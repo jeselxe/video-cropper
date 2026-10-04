@@ -37,3 +37,14 @@ export interface LogEntry {
 export type DragHandle = "start" | "end" | null;
 export type CropHandle = "move" | "nw" | "ne" | "sw" | "se" | null;
 export type Tool = "crop" | "concat";
+
+export type ProgressState = {
+  progress: number; // 0 → 1
+  currentTime: number; // seconds
+  duration: number; // seconds
+  speed?: string;
+  status: "idle" | "processing" | "done" | "error";
+};
+
+/** Payload of the `ffmpeg-progress` event, serialized from `FfmpegProgress`. */
+export type FfmpegProgressPayload = Omit<ProgressState, "status">;

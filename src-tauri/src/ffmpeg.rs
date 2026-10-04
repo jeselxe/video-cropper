@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::process::Command as StdCommand;
-use tauri::api::process::Command;
+use tauri::api::process::{Command, CommandEvent};
 use tauri::async_runtime;
 use tauri::Window;
 
@@ -57,6 +57,55 @@ struct FFprobeStream {
 #[derive(Debug, Deserialize)]
 struct FFprobeFormat {
     duration: Option<String>,
+}
+
+/// Payload emitted on the `ffmpeg-progress` event.
+#[derive(Serialize, Debug, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegProgress {
+    pub progress: f64,
+    pub current_time: f64,
+    pub duration: f64,
+    pub speed: Option<String>,
+}
+
+/// Keys FFmpeg writes to stderr for `-progress pipe:2`. Everything else on
+/// stderr is a regular log line and gets forwarded to `ffmpeg-log`.
+const PROGRESS_KEYS: [&str; 10] = [
+    "frame",
+    "fps",
+    "stream_0_0_q",
+    "bitrate",
+    "total_size",
+    "out_time_us",
+    "out_time_ms",
+    "out_time",
+    "dup_frames",
+    "speed",
+];
+
+fn is_progress_key(key: &str) -> bool {
+    PROGRESS_KEYS.contains(&key) || key == "progress"
+}
+
+#[derive(Default)]
+struct ProgressState {
+    out_time: Option<String>,
+    speed: Option<String>,
+}
+
+impl ProgressState {
+    fn update(&mut self, key: &str, value: &str) {
+        match key {
+            "out_time" => self.out_time = Some(value.to_string()),
+            "speed" => self.speed = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[tauri::command]
@@ -122,9 +171,7 @@ pub async fn extract_preview_frame(
 ) -> Result<Vec<u8>, String> {
     async_runtime::spawn_blocking(move || {
         let timestamp = format!("{:.3}", time.max(0.0));
-        let scale_filter = format!(
-            "scale={max_width}:-2:force_original_aspect_ratio=decrease"
-        );
+        let scale_filter = format!("scale={max_width}:-2:force_original_aspect_ratio=decrease");
 
         let output = StdCommand::new("ffmpeg")
             .args([
@@ -185,6 +232,12 @@ pub async fn concat_videos(window: Window, args: ConcatArgs) -> Result<String, S
         .collect::<Vec<_>>()
         .join("\n");
 
+    // Probing spawns one ffprobe per file, so keep it off the async runtime.
+    let probe_paths = args.input_paths.clone();
+    let total_duration = async_runtime::spawn_blocking(move || get_total_duration(&probe_paths))
+        .await
+        .unwrap_or(0.0);
+
     fs::write(&list_file_path, concat_manifest).map_err(|error| error.to_string())?;
 
     let list_file_str = list_file_path.to_string_lossy().to_string();
@@ -198,57 +251,27 @@ pub async fn concat_videos(window: Window, args: ConcatArgs) -> Result<String, S
         "-c",
         "copy",
         "-y",
+        "-loglevel",
+        "info",
+        "-progress",
+        "pipe:2",
+        "-nostats",
         &args.output_path,
     ];
 
     let command = Command::new("ffmpeg").args(ffmpeg_args);
-    let (mut rx, _) = command.spawn().map_err(|e| e.to_string())?;
+    let (rx, _) = command.spawn().map_err(|e| e.to_string())?;
 
     async_runtime::spawn(async move {
-        let mut exit_code: Option<i32> = None;
-        let mut command_error: Option<String> = None;
-        let mut last_progress_line: Option<String> = None;
-
-        while let Some(event) = rx.recv().await {
-            match event {
-                tauri::api::process::CommandEvent::Stdout(_) => {}
-                tauri::api::process::CommandEvent::Stderr(line) => {
-                    if last_progress_line.as_ref() != Some(&line) {
-                        let _ = window.emit("ffmpeg-progress", line.clone());
-                        last_progress_line = Some(line);
-                    }
-                }
-                tauri::api::process::CommandEvent::Terminated(payload) => {
-                    exit_code = payload.code;
-                    break;
-                }
-                tauri::api::process::CommandEvent::Error(err) => {
-                    command_error = Some(err.clone());
-                    break;
-                }
-                _ => {}
-            }
-        }
+        monitor_ffmpeg(
+            window,
+            rx,
+            total_duration,
+            "Successfully concatenated videos",
+        )
+        .await;
 
         let _ = fs::remove_file(&list_file_path);
-
-        if let Some(err) = command_error {
-            let _ = window.emit("ffmpeg-error", format!("Tauri Command Error: {}", err));
-        } else if let Some(code) = exit_code {
-            if code == 0 {
-                let _ = window.emit("ffmpeg-finished", "Successfully concatenated videos");
-            } else {
-                let _ = window.emit(
-                    "ffmpeg-error",
-                    format!("FFmpeg exited with error code: {}", code),
-                );
-            }
-        } else {
-            let _ = window.emit(
-                "ffmpeg-error",
-                "FFmpeg process finished without explicit status code.",
-            );
-        }
     });
 
     Ok("Concatenation started".to_string())
@@ -268,101 +291,168 @@ pub async fn process_video(window: Window, args: ExportArgs) -> Result<String, S
 
     // FIX: Store these temporary strings
     let start_time_str = args.selection.start.to_string();
-    let end_time_str = args.selection.end.to_string();
+    let duration = args.selection.end - args.selection.start;
+    let export_duration = duration.to_string();
 
     let ffmpeg_args = vec![
         "-i",
         &args.input_path,
         "-ss",
-        &start_time_str, // <-- Use the stored variable
-        "-to",
-        &end_time_str, // <-- Use the stored variable
+        &start_time_str,
+        "-t",
+        &export_duration,
         "-filter:v",
         &crop_filter,
+        "-c:v",
+        "libx264",
         "-c:a",
         "copy",
-        "-y", // Overwrite output
+        "-y",
+        "-loglevel",
+        "info",
+        "-progress",
+        "pipe:2",
+        "-nostats",
         &args.output_path,
     ];
 
     // 2. Spawn Command
     let command = Command::new("ffmpeg").args(ffmpeg_args);
 
-    let (mut rx, _) = command.spawn().map_err(|e| e.to_string())?;
+    let (rx, _) = command.spawn().map_err(|e| e.to_string())?;
 
     // 3. Monitor Progress (simplified)
     async_runtime::spawn(async move {
-        let mut exit_code: Option<i32> = None;
-        let mut command_error: Option<String> = None;
-        let mut last_progress_line: Option<String> = None; // State to track the last emitted line
-
-        while let Some(event) = rx.recv().await {
-            match event {
-                tauri::api::process::CommandEvent::Stdout(_line) => {
-                    // Ignore Stdout for progress to prevent duplication,
-                    // as progress is usually on Stderr.
-                    // You can log it if needed for debugging, but don't emit to frontend.
-                }
-                tauri::api::process::CommandEvent::Stderr(line) => {
-                    // FFmpeg usually outputs stats to Stderr
-                    if last_progress_line.as_ref() != Some(&line) {
-                        // 1. Emit the progress line
-                        window.emit("ffmpeg-progress", line.clone()).unwrap();
-
-                        // 2. Update the tracking state
-                        last_progress_line = Some(line);
-                    }
-                }
-                tauri::api::process::CommandEvent::Terminated(payload) => {
-                    // The FFmpeg process has exited.
-                    exit_code = payload.code;
-                    println!("FFmpeg Terminated with code: {:?}", payload.code);
-                    // Break the loop to handle final status
-                    break;
-                }
-                tauri::api::process::CommandEvent::Error(err) => {
-                    // An error occurred spawning or running the command itself
-                    command_error = Some(err.clone());
-                    println!("FFmpeg Command Error: {}", err);
-                    // Break the loop to handle final status
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        // --- Post-Execution Event Handling ---
-
-        if let Some(err) = command_error {
-            // 4a. Emit Error if the command failed to execute
-            window
-                .emit("ffmpeg-error", format!("Tauri Command Error: {}", err))
-                .unwrap();
-        } else if let Some(code) = exit_code {
-            if code == 0 {
-                // 4b. Emit Finished if the exit code is 0 (Success)
-                window
-                    .emit("ffmpeg-finished", "Successfully processed video")
-                    .unwrap();
-            } else {
-                // 4c. Emit Error if the exit code is non-zero (Failure)
-                window
-                    .emit(
-                        "ffmpeg-error",
-                        format!("FFmpeg exited with error code: {}", code),
-                    )
-                    .unwrap();
-            }
-        } else {
-            // Fallback for an unexpected loop exit
-            window
-                .emit(
-                    "ffmpeg-error",
-                    "FFmpeg process finished without explicit status code.",
-                )
-                .unwrap();
-        }
+        monitor_ffmpeg(window, rx, duration, "Successfully processed video").await;
     });
 
     Ok("Processing started".to_string())
+}
+
+async fn monitor_ffmpeg(
+    window: Window,
+    mut rx: tauri::async_runtime::Receiver<CommandEvent>,
+    total_duration: f64,
+    success_message: &'static str,
+) {
+    let mut exit_code: Option<i32> = None;
+    let mut command_error: Option<String> = None;
+
+    let mut state = ProgressState::default();
+    let mut in_progress_block = false;
+    let mut last_emit = std::time::Instant::now();
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stderr(line) => {
+                let line = line.trim();
+
+                // FFmpeg interleaves `-progress` key=value blocks with regular
+                // log lines on stderr, separated by a `progress=` marker.
+                let parsed = line.split_once('=').filter(|(key, _)| is_progress_key(key));
+
+                match parsed {
+                    Some((key, value)) => {
+                        in_progress_block = true;
+                        state.update(key, value);
+
+                        if key == "progress" {
+                            let current = state
+                                .out_time
+                                .as_deref()
+                                .and_then(parse_time_to_seconds)
+                                .unwrap_or(0.0);
+
+                            let progress = if total_duration > 0.0 {
+                                (current / total_duration).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+
+                            if value == "end" || last_emit.elapsed().as_millis() > 200 {
+                                let payload = FfmpegProgress {
+                                    progress,
+                                    current_time: current,
+                                    duration: total_duration,
+                                    speed: state.speed.clone(),
+                                };
+
+                                let _ = window.emit("ffmpeg-progress", payload);
+                                last_emit = std::time::Instant::now();
+                            }
+
+                            state.reset();
+                            in_progress_block = false;
+                        }
+                    }
+                    None if !in_progress_block && !line.is_empty() => {
+                        let _ = window.emit("ffmpeg-log", line.to_string());
+                    }
+                    None => {}
+                }
+            }
+
+            CommandEvent::Terminated(payload) => {
+                exit_code = payload.code;
+            }
+
+            CommandEvent::Error(err) => {
+                command_error = Some(err);
+            }
+
+            _ => {}
+        }
+    }
+
+    if let Some(err) = command_error {
+        let _ = window.emit("ffmpeg-error", format!("Tauri Command Error: {}", err));
+    } else if let Some(code) = exit_code {
+        if code == 0 {
+            let _ = window.emit("ffmpeg-finished", success_message);
+        } else {
+            let _ = window.emit(
+                "ffmpeg-error",
+                format!("FFmpeg exited with error code: {}", code),
+            );
+        }
+    } else {
+        let _ = window.emit(
+            "ffmpeg-error",
+            "FFmpeg process finished without explicit status code.",
+        );
+    }
+}
+
+fn parse_time_to_seconds(time: &str) -> Option<f64> {
+    let mut parts = time.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+
+    if parts.next().is_some() {
+        return None;
+    }
+
+    Some(hours * 3600.0 + minutes * 60.0 + seconds.max(0.0))
+}
+
+fn get_duration(path: &str) -> Option<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+
+    output.stdout.trim().parse::<f64>().ok()
+}
+
+fn get_total_duration(files: &[String]) -> f64 {
+    files.iter().filter_map(|f| get_duration(f)).sum()
 }

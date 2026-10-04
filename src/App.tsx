@@ -14,8 +14,10 @@ import {
   ConcatArgs,
   CropArea,
   ExportArgs,
+  FfmpegProgressPayload,
   LogEntry,
   PreviewMetadata,
+  ProgressState,
   Tool,
 } from "./types";
 import { formatTime } from "./utils/format";
@@ -46,6 +48,12 @@ const App: React.FC = () => {
 
   // Logs & Status
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [progress, setProgress] = useState<ProgressState>({
+    progress: 0,
+    currentTime: 0,
+    duration: 0,
+    status: "idle",
+  });
   const [isProcessing, setIsProcessing] = useState(false);
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
 
@@ -152,7 +160,8 @@ const App: React.FC = () => {
         URL.revokeObjectURL(imageUrl);
       } catch (error) {
         if (force) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message =
+            error instanceof Error ? error.message : String(error);
           addLog(`Preview frame failed: ${message}`, "error");
         }
       }
@@ -308,6 +317,12 @@ const App: React.FC = () => {
       }
 
       setIsProcessing(true);
+      setProgress({
+        progress: 0,
+        currentTime: 0,
+        duration: 0,
+        status: "processing",
+      });
       addLog(`Starting export to ${outputPath}`, "info");
 
       const args: ExportArgs = {
@@ -328,6 +343,7 @@ const App: React.FC = () => {
       await invoke("process_video", { args });
     } catch (e) {
       setIsProcessing(false);
+      setProgress((prev) => ({ ...prev, status: "error" }));
       addLog(`Export start failed: ${e}`, "error");
     }
   };
@@ -350,6 +366,12 @@ const App: React.FC = () => {
       }
 
       setIsProcessing(true);
+      setProgress({
+        progress: 0,
+        currentTime: 0,
+        duration: 0,
+        status: "processing",
+      });
       addLog(`Starting concat to ${outputPath}`, "info");
 
       const args: ConcatArgs = {
@@ -360,6 +382,7 @@ const App: React.FC = () => {
       await invoke("concat_videos", { args });
     } catch (e) {
       setIsProcessing(false);
+      setProgress((prev) => ({ ...prev, status: "error" }));
       addLog(`Concat start failed: ${e}`, "error");
     }
   };
@@ -428,13 +451,34 @@ const App: React.FC = () => {
   // --- Listeners ---
   useEffect(() => {
     const unlisten = [
-      listen<string>("ffmpeg-progress", (e) => addLog(e.payload, "progress")),
+      listen<string>("ffmpeg-log", (e) => addLog(e.payload, "progress")),
       listen<string>("ffmpeg-finished", () => {
         addLog("Operation completed successfully!", "success");
         setIsProcessing(false);
+        setProgress((prev) => ({
+          ...prev,
+          progress: 1,
+          status: "done",
+        }));
+      }),
+      listen<FfmpegProgressPayload>("ffmpeg-progress", (event) => {
+        const data = event.payload;
+
+        setProgress((prev) => ({
+          ...prev,
+          progress: data.progress,
+          currentTime: data.currentTime,
+          duration: data.duration,
+          speed: data.speed,
+          status: "processing",
+        }));
       }),
       listen<string>("ffmpeg-error", (e) => {
         addLog("FFmpeg Error: " + e.payload, "error");
+        setProgress((prev) => ({
+          ...prev,
+          status: "error",
+        }));
         setIsProcessing(false);
       }),
     ];
@@ -611,7 +655,8 @@ const App: React.FC = () => {
               onMoveFile={(index, direction) => {
                 setConcatFiles((prev) => {
                   const targetIndex = index + direction;
-                  if (targetIndex < 0 || targetIndex >= prev.length) return prev;
+                  if (targetIndex < 0 || targetIndex >= prev.length)
+                    return prev;
                   const next = [...prev];
                   [next[index], next[targetIndex]] = [
                     next[targetIndex],
@@ -630,6 +675,20 @@ const App: React.FC = () => {
 
         {/* 3. Footer Status Bar */}
         <footer className="app-footer">
+          <div className="progress-container">
+            <div
+              className="progress-bar"
+              style={{ width: `${progress.progress * 100}%` }}
+            />
+          </div>
+          <div>
+            {formatTime(progress.currentTime)} / {formatTime(progress.duration)}
+          </div>
+          <div>
+            {progress.status === "processing" && "Processing video..."}
+            {progress.status === "done" && "✅ Done"}
+            {progress.status === "error" && "❌ Error"}
+          </div>
           <button
             className="status-btn"
             onClick={() => setIsLogModalOpen(true)}
@@ -641,9 +700,7 @@ const App: React.FC = () => {
               {isLoadingMetadata ? "Loading metadata..." : lastLog.message}
             </span>
           </button>
-          <div style={{ opacity: 0.5 }}>
-            {statusFileLabel}
-          </div>
+          <div style={{ opacity: 0.5 }}>{statusFileLabel}</div>
         </footer>
       </div>
 

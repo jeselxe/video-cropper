@@ -315,7 +315,8 @@ body {
     color: var(--text-muted);
     text-align: center;
 }
-.concat-empty-note, .concat-help {
+.concat-empty-note,
+.concat-help {
     color: var(--text-muted);
     font-size: 0.8rem;
 }
@@ -566,4 +567,17 @@ body {
 }
 .log-item.progress .log-msg {
     color: #fbbf24;
+}
+.progress-container {
+    width: 100%;
+    background-color: var(--bg-input);
+    height: 0.6rem;
+    border-radius: 999px;
+    overflow: hidden;
+}
+.progress-bar {
+    background-color: var(--primary);
+    height: 100%;
+    border-radius: 999px;
+    transition: width 200ms ease-out;
 }
