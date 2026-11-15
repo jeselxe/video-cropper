@@ -294,11 +294,13 @@ pub async fn process_video(window: Window, args: ExportArgs) -> Result<String, S
     let duration = args.selection.end - args.selection.start;
     let export_duration = duration.to_string();
 
+    // Place -ss before -i (input seeking) so FFmpeg decodes only the
+    // requested segment and emits output timestamps starting at 0.
     let ffmpeg_args = vec![
-        "-i",
-        &args.input_path,
         "-ss",
         &start_time_str,
+        "-i",
+        &args.input_path,
         "-t",
         &export_duration,
         "-filter:v",
