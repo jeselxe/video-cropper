@@ -1,0 +1,238 @@
+use chrono::Datelike;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use gpui::{div, prelude::*, px, rgb, MouseButton, MouseMoveEvent, SharedString, Window};
+
+use crate::model::*;
+use crate::widgets;
+
+pub(crate) struct CropPreview {
+    pub(crate) active_tool: Tool,
+    pub(crate) video_path: Option<SharedString>,
+    pub(crate) video_w: f32,
+    pub(crate) video_h: f32,
+    pub(crate) crop: CropRect,
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+    pub(crate) duration: f32,
+    pub(crate) current_time: f32,
+    pub(crate) frame_path: Option<PathBuf>,
+    pub(crate) processing: bool,
+    pub(crate) export_status: String,
+    pub(crate) export: Arc<Mutex<ExportState>>,
+    pub(crate) drag_mode: DragMode,
+    pub(crate) drag_last: Option<(f32, f32)>,
+    pub(crate) concat_files: Vec<PathBuf>,
+    pub(crate) concat_durations: Vec<f32>,
+    pub(crate) concat_selected: usize,
+    pub(crate) concat_status: String,
+    pub(crate) cover_teams: Vec<CoverTeam>,
+    pub(crate) cover_backgrounds: Vec<String>,
+    pub(crate) cover_home: usize,
+    pub(crate) cover_away: usize,
+    pub(crate) cover_home_score: u32,
+    pub(crate) cover_away_score: u32,
+    pub(crate) cover_competition: char,
+    pub(crate) cover_matchday: u32,
+    pub(crate) cover_date: String,
+    pub(crate) cover_bg: usize,
+    pub(crate) cover_strict: bool,
+    pub(crate) cover_status: String,
+    pub(crate) cover_path: Option<PathBuf>,
+    pub(crate) cover_team_menu: Option<bool>,
+    pub(crate) cover_date_picker: bool,
+    pub(crate) cover_calendar_month: chrono::NaiveDate,
+    pub(crate) cover_edit_field: Option<u8>,
+}
+
+impl CropPreview {
+    pub(crate) fn new(
+        cover_teams: Vec<CoverTeam>,
+        cover_backgrounds: Vec<String>,
+        cover_date: String,
+    ) -> Self {
+        Self {
+            active_tool: Tool::Crop,
+            video_path: None,
+            video_w: 0.0,
+            video_h: 0.0,
+            crop: CropRect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            start: 0.0,
+            end: 10.0,
+            duration: 10.0,
+            current_time: 0.0,
+            frame_path: None,
+            processing: false,
+            export_status: "Idle".into(),
+            export: Arc::new(Mutex::new(ExportState::default())),
+            drag_mode: DragMode::None,
+            drag_last: None,
+            concat_files: Vec::new(),
+            concat_durations: Vec::new(),
+            concat_selected: 0,
+            concat_status: "No clips".into(),
+            cover_teams,
+            cover_backgrounds,
+            cover_home: 0,
+            cover_away: 1,
+            cover_home_score: 0,
+            cover_away_score: 0,
+            cover_competition: 'm',
+            cover_matchday: 1,
+            cover_date,
+            cover_bg: 0,
+            cover_strict: false,
+            cover_status: "Ready".into(),
+            cover_path: None,
+            cover_team_menu: None,
+            cover_date_picker: false,
+            cover_calendar_month: chrono::Local::now()
+                .date_naive()
+                .with_day(1)
+                .unwrap_or_else(|| chrono::Local::now().date_naive()),
+            cover_edit_field: None,
+        }
+    }
+}
+
+impl gpui::Render for CropPreview {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let body = match self.active_tool {
+            Tool::Crop => self.render_crop(cx),
+            Tool::Concat => self.render_concat(cx),
+            Tool::Cover => self.render_cover(cx),
+        };
+        let overlay: gpui::AnyElement = if self.cover_team_menu.is_some() {
+            self.render_team_picker(cx)
+        } else if self.cover_date_picker {
+            self.render_date_picker(cx)
+        } else {
+            div().into_any_element()
+        };
+
+        let file_name = self
+            .video_path
+            .as_ref()
+            .and_then(|p| std::path::Path::new(p.as_str()).file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("No source")
+            .to_string();
+        let export_progress = { self.export.lock().unwrap().progress };
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(BG))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                let (mx, my) = (f32::from(event.position.x), f32::from(event.position.y));
+                if this.drag_mode != DragMode::None {
+                    this.apply_drag(mx, my);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.drag_mode = DragMode::None;
+                    this.drag_last = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .h(px(52.0))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb(PANEL))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(18.0)).h(px(18.0)).bg(rgb(ACCENT)).rounded_sm())
+                            .child(div().text_sm().text_color(rgb(TEXT)).child("VIDEO CROPPER"))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(PANEL_ALT))
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("LOCAL · FFMPEG"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .h_full()
+                            .items_center()
+                            .child(widgets::tab(
+                                cx,
+                                "Crop & Trim",
+                                Tool::Crop,
+                                self.active_tool,
+                            ))
+                            .child(widgets::tab(cx, "Concat", Tool::Concat, self.active_tool))
+                            .child(widgets::tab(cx, "Cover", Tool::Cover, self.active_tool)),
+                    ),
+            )
+            .child(div().flex_1().p_3().child(body))
+            .child(
+                div().h(px(3.0)).w_full().bg(rgb(PANEL_ALT)).child(
+                    div()
+                        .h(px(3.0))
+                        .w(gpui::relative(export_progress))
+                        .bg(rgb(ACCENT)),
+                ),
+            )
+            .child(
+                div()
+                    .h(px(28.0))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb(PANEL))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(file_name)
+                    .child(if self.processing {
+                        format!("Exporting… {:.0}%", export_progress * 100.0)
+                    } else {
+                        match self.active_tool {
+                            Tool::Crop => {
+                                "Drag the crop box or its handles · Click the timeline to seek"
+                                    .to_string()
+                            }
+                            Tool::Concat => {
+                                "Add clips, order the sequence, then export".to_string()
+                            }
+                            Tool::Cover => {
+                                "Set match details, generate the cover, then open the output folder"
+                                    .to_string()
+                            }
+                        }
+                    }),
+            )
+            .child(overlay)
+    }
+}

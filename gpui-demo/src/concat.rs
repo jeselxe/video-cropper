@@ -1,0 +1,283 @@
+use std::process::Command;
+
+use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context};
+use rfd::FileDialog;
+
+use crate::app::CropPreview;
+use crate::model::*;
+use crate::utils::{format_time, probe_duration};
+use crate::widgets;
+
+impl CropPreview {
+    pub(crate) fn add_concat_files(&mut self) {
+        if let Some(paths) = FileDialog::new()
+            .add_filter("Video", &["mp4", "mov", "mkv"])
+            .pick_files()
+        {
+            for path in paths {
+                let dur = probe_duration(path.to_str().unwrap_or(""));
+                self.concat_files.push(path);
+                self.concat_durations.push(dur);
+            }
+            self.concat_status = format!("{} clip(s)", self.concat_files.len());
+        }
+    }
+
+    pub(crate) fn move_concat(&mut self, dir: isize) {
+        if self.concat_files.is_empty() {
+            return;
+        }
+        let i = self.concat_selected.min(self.concat_files.len() - 1);
+        let j = (i as isize + dir).clamp(0, self.concat_files.len() as isize - 1) as usize;
+        if i != j {
+            self.concat_files.swap(i, j);
+            self.concat_durations.swap(i, j);
+            self.concat_selected = j;
+        }
+    }
+
+    pub(crate) fn remove_concat(&mut self) {
+        if self.concat_files.is_empty() {
+            return;
+        }
+        let i = self.concat_selected.min(self.concat_files.len() - 1);
+        self.concat_files.remove(i);
+        self.concat_durations.remove(i);
+        self.concat_selected = i.saturating_sub(1);
+        self.concat_status = format!("{} clip(s)", self.concat_files.len());
+    }
+
+    pub(crate) fn export_concat(&mut self) {
+        if self.concat_files.len() < 2 {
+            self.concat_status = "Add at least 2 clips".into();
+            return;
+        }
+        let Some(out) = FileDialog::new().add_filter("MP4", &["mp4"]).save_file() else {
+            return;
+        };
+        let manifest = self
+            .concat_files
+            .iter()
+            .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let list_path = std::env::temp_dir().join("gpui-concat-list.txt");
+        if std::fs::write(&list_path, manifest).is_err() {
+            self.concat_status = "Failed to write list".into();
+            return;
+        }
+        let status = Command::new("ffmpeg")
+            .args([
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                list_path.to_str().unwrap_or("list.txt"),
+                "-c",
+                "copy",
+                "-y",
+                out.to_str().unwrap_or("concat.mp4"),
+            ])
+            .status();
+        self.concat_status = match status {
+            Ok(s) if s.success() => "Concat export done".into(),
+            Ok(s) => format!("Concat failed: {:?}", s.code()),
+            Err(e) => format!("Concat error: {e}"),
+        };
+    }
+
+    pub(crate) fn render_concat(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let concat_total: f32 = self.concat_durations.iter().sum::<f32>().max(1.0);
+        let mut concat_clips = Vec::new();
+        for (i, path) in self.concat_files.iter().enumerate() {
+            let dur = self.concat_durations.get(i).copied().unwrap_or(1.0);
+            let width = (700.0 * dur / concat_total).max(36.0);
+            let selected = i == self.concat_selected;
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip")
+                .to_string();
+            concat_clips.push(
+                div()
+                    .id(("concat-clip", i))
+                    .w(px(width))
+                    .h(px(72.0))
+                    .bg(if selected {
+                        rgb(0x1f3a60)
+                    } else {
+                        rgb(PANEL_ALT)
+                    })
+                    .border_1()
+                    .border_color(if selected { rgb(ACCENT) } else { rgb(BORDER) })
+                    .rounded_sm()
+                    .px_2()
+                    .py_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(rgb(TEXT))
+                    .cursor_pointer()
+                    .child(label)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format_time(dur)),
+                    )
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.concat_selected = i;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let track = if self.concat_files.is_empty() {
+            div()
+                .h(px(140.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .border_dashed()
+                .rounded_md()
+                .text_color(rgb(MUTED))
+                .child("Add clips to build a sequence")
+        } else {
+            div()
+                .h(px(140.0))
+                .w_full()
+                .p_3()
+                .flex()
+                .items_center()
+                .gap_1()
+                .bg(rgb(0x0b0d10))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .rounded_md()
+                .children(concat_clips)
+        };
+
+        div()
+            .flex()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(widgets::section_label("Sequence · V1"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{} clip(s) · {}",
+                                        self.concat_files.len(),
+                                        format_time(concat_total)
+                                    )),
+                            ),
+                    )
+                    .child(track)
+                    .child(
+                        widgets::panel()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(widgets::button(cx, "Add clips", "concat-add", |t, _| {
+                                t.add_concat_files();
+                            }))
+                            .child(widgets::button(cx, "← Move", "concat-left", |t, _| {
+                                t.move_concat(-1);
+                            }))
+                            .child(widgets::button(cx, "Move →", "concat-right", |t, _| {
+                                t.move_concat(1);
+                            }))
+                            .child(widgets::button(cx, "Remove", "concat-remove", |t, _| {
+                                t.remove_concat();
+                            }))
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(self.concat_status.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(300.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        widgets::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(widgets::section_label("Sequence"))
+                            .child(widgets::stat_row(
+                                "Clips",
+                                self.concat_files.len().to_string(),
+                            ))
+                            .child(widgets::stat_row("Total", format_time(concat_total)))
+                            .child(widgets::stat_row(
+                                "Selected",
+                                format!("Clip {}", self.concat_selected + 1),
+                            ))
+                            .child(
+                                div()
+                                    .mt_2()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Order here is the order FFmpeg concatenates. Use Move to reorder."),
+                            ),
+                    )
+                    .child(
+                        widgets::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(widgets::section_label("Export"))
+                            .child(
+                                div()
+                                    .id("concat-export")
+                                    .h(px(36.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(0xffffff))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x2f74e0)))
+                                    .child("Export sequence")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.export_concat();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Concat uses stream copy. Keep clips from the same camera and recording mode for clean results."),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
