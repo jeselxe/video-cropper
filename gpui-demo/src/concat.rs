@@ -1,4 +1,7 @@
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context};
 use rfd::FileDialog;
@@ -9,18 +12,62 @@ use crate::utils::{format_time, probe_duration};
 use crate::widgets;
 
 impl CropPreview {
-    pub(crate) fn add_concat_files(&mut self) {
-        if let Some(paths) = FileDialog::new()
+    pub(crate) fn add_concat_files(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = FileDialog::new()
             .add_filter("Video", &["mp4", "mov", "mkv"])
             .pick_files()
-        {
-            for path in paths {
-                let dur = probe_duration(path.to_str().unwrap_or(""));
-                self.concat_files.push(path);
-                self.concat_durations.push(dur);
-            }
-            self.concat_status = format!("{} clip(s)", self.concat_files.len());
+        else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
         }
+        for path in &paths {
+            self.concat_files.push(path.clone());
+            self.concat_durations.push(0.0);
+        }
+        self.concat_status = format!("{} clip(s) · probing…", self.concat_files.len());
+
+        // ffprobe takes ~100ms per clip: run it off the UI thread and fold the
+        // results back in on the foreground executor.
+        let probed: Arc<Mutex<Option<Vec<(PathBuf, f32)>>>> = Arc::new(Mutex::new(None));
+        let worker = probed.clone();
+        std::thread::spawn(move || {
+            let durations = paths
+                .iter()
+                .map(|p| (p.clone(), probe_duration(p.to_str().unwrap_or(""))))
+                .collect::<Vec<_>>();
+            *worker.lock().unwrap() = Some(durations);
+        });
+
+        let view = cx.entity();
+        cx.spawn(|_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                loop {
+                    gpui::Timer::after(Duration::from_millis(120)).await;
+                    let ready = { probed.lock().unwrap().clone() };
+                    let Some(durations) = ready else {
+                        continue;
+                    };
+                    let _ = app.update(|cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            for (path, dur) in durations {
+                                if let Some(i) = this.concat_files.iter().position(|p| *p == path) {
+                                    if let Some(slot) = this.concat_durations.get_mut(i) {
+                                        *slot = dur;
+                                    }
+                                }
+                            }
+                            this.concat_status = format!("{} clip(s)", this.concat_files.len());
+                            cx.notify();
+                        });
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn move_concat(&mut self, dir: isize) {
@@ -47,7 +94,10 @@ impl CropPreview {
         self.concat_status = format!("{} clip(s)", self.concat_files.len());
     }
 
-    pub(crate) fn export_concat(&mut self) {
+    pub(crate) fn export_concat(&mut self, cx: &mut Context<Self>) {
+        if self.concat_exporting {
+            return;
+        }
         if self.concat_files.len() < 2 {
             self.concat_status = "Add at least 2 clips".into();
             return;
@@ -61,30 +111,82 @@ impl CropPreview {
             .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join("\n");
-        let list_path = std::env::temp_dir().join("gpui-concat-list.txt");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let list_path = std::env::temp_dir().join(format!("gpui-concat-list-{stamp}.txt"));
         if std::fs::write(&list_path, manifest).is_err() {
             self.concat_status = "Failed to write list".into();
             return;
         }
-        let status = Command::new("ffmpeg")
-            .args([
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                list_path.to_str().unwrap_or("list.txt"),
-                "-c",
-                "copy",
-                "-y",
-                out.to_str().unwrap_or("concat.mp4"),
-            ])
-            .status();
-        self.concat_status = match status {
-            Ok(s) if s.success() => "Concat export done".into(),
-            Ok(s) => format!("Concat failed: {:?}", s.code()),
-            Err(e) => format!("Concat error: {e}"),
-        };
+
+        self.concat_exporting = true;
+        self.concat_status = "Concatenating…".into();
+
+        // Never block the UI thread on ffmpeg: hand the work to a worker thread
+        // and poll its result from the foreground executor so the window keeps
+        // repainting.
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let worker = result.clone();
+        let list_arg = list_path.clone();
+        let out_arg = out.clone();
+        std::thread::spawn(move || {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    list_arg.to_str().unwrap_or("list.txt"),
+                    "-c",
+                    "copy",
+                    "-y",
+                    out_arg.to_str().unwrap_or("concat.mp4"),
+                ])
+                .output();
+            let _ = std::fs::remove_file(&list_arg);
+            let res = match output {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let lines: Vec<&str> = stderr.lines().rev().take(3).collect();
+                    let tail = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                    Err(format!("ffmpeg exited {:?}: {tail}", o.status.code()))
+                }
+                Err(e) => Err(format!("ffmpeg not found: {e}")),
+            };
+            *worker.lock().unwrap() = Some(res);
+        });
+
+        let out_label = out.display().to_string();
+        let view = cx.entity();
+        cx.spawn(|_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                loop {
+                    gpui::Timer::after(Duration::from_millis(200)).await;
+                    let finished = { result.lock().unwrap().clone() };
+                    let Some(res) = finished else {
+                        continue;
+                    };
+                    let _ = app.update(|cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.concat_exporting = false;
+                            this.concat_status = match res {
+                                Ok(()) => format!("Saved {out_label}"),
+                                Err(e) => format!("Concat failed: {e}"),
+                            };
+                            cx.notify();
+                        });
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn render_concat(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -195,9 +297,30 @@ impl CropPreview {
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(widgets::button(cx, "Add clips", "concat-add", |t, _| {
-                                t.add_concat_files();
-                            }))
+                            .child(
+                                div()
+                                    .id("concat-add")
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(PANEL_ALT))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_color(rgb(TEXT))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(rgb(0x262b32))
+                                            .border_color(rgb(ACCENT))
+                                            .text_color(rgb(0xffffff))
+                                    })
+                                    .child("Add clips")
+                                    .on_click(cx.listener(
+                                        |this, _event: &ClickEvent, _window, cx| {
+                                            this.add_concat_files(cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
                             .child(widgets::button(cx, "← Move", "concat-left", |t, _| {
                                 t.move_concat(-1);
                             }))
@@ -259,14 +382,26 @@ impl CropPreview {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(0xffffff))
+                                    .bg(rgb(if self.concat_exporting {
+                                        PANEL_ALT
+                                    } else {
+                                        ACCENT
+                                    }))
+                                    .text_color(rgb(if self.concat_exporting {
+                                        MUTED
+                                    } else {
+                                        0xffffff
+                                    }))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(0x2f74e0)))
-                                    .child("Export sequence")
+                                    .child(if self.concat_exporting {
+                                        "Concatenating…"
+                                    } else {
+                                        "Export sequence"
+                                    })
                                     .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.export_concat();
+                                        this.export_concat(cx);
                                         cx.notify();
                                     })),
                             )
