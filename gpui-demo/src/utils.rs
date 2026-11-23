@@ -39,6 +39,35 @@ pub(crate) fn probe_duration(path: &str) -> f32 {
         .unwrap_or(5.0)
 }
 
+/// Remove temp artefacts this app left behind (crashes skip the normal
+/// cleanup): preview frames and concat manifests older than `max_age`.
+pub(crate) fn clean_stale_temp_files(max_age: std::time::Duration) {
+    const PREFIXES: [&str; 2] = ["gpui-cropper-preview-", "gpui-concat-list-"];
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let stale = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub(crate) fn cover_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()

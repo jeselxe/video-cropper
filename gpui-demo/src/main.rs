@@ -11,9 +11,12 @@ mod widgets;
 
 use gpui::{px, size, App, AppContext, Bounds, WindowBounds, WindowOptions};
 
-use utils::{load_cover_backgrounds, load_cover_teams};
+use utils::{clean_stale_temp_files, load_cover_backgrounds, load_cover_teams};
 
 fn main() {
+    // Sweep leftovers from previous runs without delaying first paint.
+    std::thread::spawn(|| clean_stale_temp_files(std::time::Duration::from_secs(24 * 60 * 60)));
+
     gpui::Application::new().run(|cx: &mut App| {
         let cover_teams = load_cover_teams();
         let cover_backgrounds = load_cover_backgrounds();
