@@ -183,7 +183,7 @@ impl CropPreview {
                     .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                         let x = f32::from(event.position().x) - 20.0;
                         this.seek_timeline(x);
-                        this.extract_frame(this.current_time);
+                        this.request_frame(this.current_time, cx);
                         cx.notify();
                     }))
                     .child(
@@ -224,8 +224,9 @@ impl CropPreview {
                     .child(w::button(cx, "Set Out", "set-out", |t, _| {
                         t.end = t.current_time.max(t.start + 0.25)
                     }))
-                    .child(w::button(cx, "Frame", "frame-now", |t, _| {
-                        t.extract_frame(t.current_time);
+                    .child(w::button_cx(cx, "Frame", "frame-now", |t, _, cx| {
+                        let time = t.current_time;
+                        t.request_frame(time, cx);
                     }))
                     .child(w::button(cx, "Play Preview", "play-preview", |t, _| {
                         t.play_external_preview();
@@ -257,18 +258,16 @@ impl CropPreview {
                             format!("{} × {}", self.video_w as u32, self.video_h as u32),
                         ))
                         .child(w::stat_row("Duration", format_time(self.duration)))
-                        .child(div().mt_2().child(w::button(
+                        .child(div().mt_2().child(w::button_cx(
                             cx,
                             "Open video…",
                             "select-video",
-                            |t, _| {
+                            |t, _, cx| {
                                 if let Some(path) = FileDialog::new()
                                     .add_filter("Video", &["mp4", "mov", "mkv"])
                                     .pick_file()
                                 {
-                                    t.video_path = Some(path.display().to_string().into());
-                                    t.probe(path.to_str().unwrap_or(""));
-                                    t.extract_frame(0.0);
+                                    t.open_video(path, cx);
                                 }
                             },
                         ))),

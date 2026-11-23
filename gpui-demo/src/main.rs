@@ -1,4 +1,5 @@
 mod app;
+mod bg;
 mod concat;
 mod cover;
 mod crop;

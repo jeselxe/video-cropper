@@ -7,9 +7,101 @@ use gpui::{
 };
 
 use crate::app::CropPreview;
+use crate::bg;
 use crate::model::*;
 use crate::utils::cover_dir;
 use crate::widgets as w;
+
+pub(crate) struct CoverOutcome {
+    pub(crate) status: String,
+    pub(crate) path: Option<PathBuf>,
+}
+
+struct CoverJob {
+    dir: PathBuf,
+    output_dir: PathBuf,
+    home: String,
+    away: String,
+    home_score: String,
+    away_score: String,
+    matchday: String,
+    date: String,
+    competition: String,
+    background: String,
+    strict: bool,
+}
+
+fn render_cover(job: CoverJob) -> CoverOutcome {
+    let mut cmd = Command::new("pipenv");
+    cmd.current_dir(&job.dir).args([
+        "run",
+        "python",
+        "cli.py",
+        "-l",
+        &job.home,
+        "-v",
+        &job.away,
+        "-gl",
+        &job.home_score,
+        "-gv",
+        &job.away_score,
+        "-j",
+        &job.matchday,
+        "-f",
+        &job.date,
+        "-c",
+        &job.competition,
+        "-o",
+        job.output_dir.to_str().unwrap_or("output"),
+    ]);
+    if !job.background.is_empty() {
+        cmd.args(["-bg", &job.background]);
+    }
+    if job.strict {
+        cmd.arg("--strict");
+    }
+    let mut result = cmd.output();
+    if let Ok(out) = &result {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && stderr.contains("No module named 'PIL'") {
+            // First run on a fresh machine: prepare the copied renderer's venv.
+            let _ = Command::new("pipenv")
+                .current_dir(&job.dir)
+                .args(["run", "pip", "install", "pillow"])
+                .status();
+            result = cmd.output();
+        }
+    }
+    match result {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let path = stdout
+                .lines()
+                .find_map(|line| line.split("Portada generada: ").nth(1))
+                .map(PathBuf::from)
+                .map(|p| if p.is_absolute() { p } else { job.dir.join(p) });
+            CoverOutcome {
+                status: "Cover generated".into(),
+                path,
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            CoverOutcome {
+                status: if stderr.trim().is_empty() {
+                    "Cover generation failed".into()
+                } else {
+                    stderr.trim().to_string()
+                },
+                path: None,
+            }
+        }
+        Err(err) => CoverOutcome {
+            status: format!("Could not run pipenv: {err}"),
+            path: None,
+        },
+    }
+}
 
 impl CropPreview {
     pub(crate) fn cover_move_bg(&mut self, dir: isize) {
@@ -20,7 +112,10 @@ impl CropPreview {
         self.cover_bg = ((self.cover_bg as isize + dir).rem_euclid(n)) as usize;
     }
 
-    pub(crate) fn cover_generate(&mut self) {
+    pub(crate) fn cover_generate(&mut self, cx: &mut Context<Self>) {
+        if self.cover_generating {
+            return;
+        }
         if self.cover_teams.len() < 2 {
             self.cover_status = "Team registry unavailable".into();
             return;
@@ -32,73 +127,38 @@ impl CropPreview {
             return;
         }
         let dir = cover_dir();
-        let output_dir = dir.join("output");
-        let bg = self
-            .cover_backgrounds
-            .get(self.cover_bg)
-            .cloned()
-            .unwrap_or_default();
-        let mut cmd = Command::new("pipenv");
-        cmd.current_dir(&dir).args([
-            "run",
-            "python",
-            "cli.py",
-            "-l",
-            &home,
-            "-v",
-            &away,
-            "-gl",
-            &self.cover_home_score.to_string(),
-            "-gv",
-            &self.cover_away_score.to_string(),
-            "-j",
-            &self.cover_matchday.to_string(),
-            "-f",
-            &self.cover_date,
-            "-c",
-            &self.cover_competition.to_string(),
-            "-o",
-            output_dir.to_str().unwrap_or("output"),
-        ]);
-        if !bg.is_empty() {
-            cmd.args(["-bg", &bg]);
-        }
-        if self.cover_strict {
-            cmd.arg("--strict");
-        }
-        let mut result = cmd.output();
-        if let Ok(out) = &result {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !out.status.success() && stderr.contains("No module named 'PIL'") {
-                // First run on a fresh machine: prepare the copied renderer's venv.
-                let _ = Command::new("pipenv")
-                    .current_dir(&dir)
-                    .args(["run", "pip", "install", "pillow"])
-                    .status();
-                result = cmd.output();
-            }
-        }
-        match result {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let path = stdout
-                    .lines()
-                    .find_map(|line| line.split("Portada generada: ").nth(1))
-                    .map(PathBuf::from)
-                    .map(|p| if p.is_absolute() { p } else { dir.join(p) });
-                self.cover_path = path;
-                self.cover_status = "Cover generated".into();
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                self.cover_status = if stderr.trim().is_empty() {
-                    "Cover generation failed".into()
-                } else {
-                    stderr.trim().to_string()
-                };
-            }
-            Err(err) => self.cover_status = format!("Could not run pipenv: {err}"),
-        }
+        let job = CoverJob {
+            output_dir: dir.join("output"),
+            dir,
+            home,
+            away,
+            home_score: self.cover_home_score.to_string(),
+            away_score: self.cover_away_score.to_string(),
+            matchday: self.cover_matchday.to_string(),
+            date: self.cover_date.clone(),
+            competition: self.cover_competition.to_string(),
+            background: self
+                .cover_backgrounds
+                .get(self.cover_bg)
+                .cloned()
+                .unwrap_or_default(),
+            strict: self.cover_strict,
+        };
+
+        self.cover_generating = true;
+        self.cover_status = "Generating cover…".into();
+
+        bg::run(
+            cx,
+            move || render_cover(job),
+            |this, outcome, _cx| {
+                this.cover_generating = false;
+                this.cover_status = outcome.status;
+                if outcome.path.is_some() {
+                    this.cover_path = outcome.path;
+                }
+            },
+        );
     }
 
     pub(crate) fn render_team_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -301,6 +361,7 @@ impl CropPreview {
     }
 
     pub(crate) fn render_cover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let generating = self.cover_generating;
         let home_name = self
             .cover_teams
             .get(self.cover_home)
@@ -745,14 +806,18 @@ impl CropPreview {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(rgb(ACCENT))
-                            .text_color(rgb(0xffffff))
+                            .bg(rgb(if generating { PANEL_ALT } else { ACCENT }))
+                            .text_color(rgb(if generating { MUTED } else { 0xffffff }))
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x2f74e0)))
-                            .child("Generate cover")
+                            .child(if generating {
+                                "Generating…"
+                            } else {
+                                "Generate cover"
+                            })
                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.cover_generate();
+                                this.cover_generate(cx);
                                 cx.notify();
                             })),
                     )

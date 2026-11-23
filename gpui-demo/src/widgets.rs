@@ -100,6 +100,17 @@ pub(crate) fn button(
     id: &'static str,
     action: fn(&mut CropPreview, &ClickEvent),
 ) -> impl gpui::IntoElement {
+    button_cx(cx, label, id, move |this, event, _cx| action(this, event))
+}
+
+/// Same as [`button`], but the action also gets the context so it can spawn
+/// background work (no blocking calls inside a click handler).
+pub(crate) fn button_cx(
+    cx: &mut Context<CropPreview>,
+    label: &'static str,
+    id: &'static str,
+    action: impl Fn(&mut CropPreview, &ClickEvent, &mut Context<CropPreview>) + 'static,
+) -> impl gpui::IntoElement {
     div()
         .id(id)
         .px_3()
@@ -117,7 +128,7 @@ pub(crate) fn button(
         })
         .child(label)
         .on_click(cx.listener(move |this, event, _window, cx| {
-            action(this, event);
+            action(this, event, cx);
             cx.notify();
         }))
 }

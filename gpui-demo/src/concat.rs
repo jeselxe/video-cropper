@@ -1,15 +1,51 @@
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context};
 use rfd::FileDialog;
 
 use crate::app::CropPreview;
+use crate::bg;
 use crate::model::*;
 use crate::utils::{format_time, probe_duration};
 use crate::widgets;
+
+/// Run the stream-copy concat on the calling (worker) thread.
+fn concat_clips(list_path: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            list_path.to_str().unwrap_or("list.txt"),
+            "-c",
+            "copy",
+            "-y",
+            out.to_str().unwrap_or("concat.mp4"),
+        ])
+        .output();
+    let _ = std::fs::remove_file(list_path);
+    match output {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let tail = stderr
+                .lines()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Err(format!("ffmpeg exited {:?}: {tail}", o.status.code()))
+        }
+        Err(e) => Err(format!("ffmpeg not found: {e}")),
+    }
+}
 
 impl CropPreview {
     pub(crate) fn add_concat_files(&mut self, cx: &mut Context<Self>) {
@@ -30,44 +66,26 @@ impl CropPreview {
 
         // ffprobe takes ~100ms per clip: run it off the UI thread and fold the
         // results back in on the foreground executor.
-        let probed: Arc<Mutex<Option<Vec<(PathBuf, f32)>>>> = Arc::new(Mutex::new(None));
-        let worker = probed.clone();
-        std::thread::spawn(move || {
-            let durations = paths
-                .iter()
-                .map(|p| (p.clone(), probe_duration(p.to_str().unwrap_or(""))))
-                .collect::<Vec<_>>();
-            *worker.lock().unwrap() = Some(durations);
-        });
-
-        let view = cx.entity();
-        cx.spawn(|_weak, async_cx: &mut gpui::AsyncApp| {
-            let app = async_cx.clone();
-            async move {
-                loop {
-                    gpui::Timer::after(Duration::from_millis(120)).await;
-                    let ready = { probed.lock().unwrap().clone() };
-                    let Some(durations) = ready else {
-                        continue;
-                    };
-                    let _ = app.update(|cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            for (path, dur) in durations {
-                                if let Some(i) = this.concat_files.iter().position(|p| *p == path) {
-                                    if let Some(slot) = this.concat_durations.get_mut(i) {
-                                        *slot = dur;
-                                    }
-                                }
-                            }
-                            this.concat_status = format!("{} clip(s)", this.concat_files.len());
-                            cx.notify();
-                        });
-                    });
-                    break;
+        let probes = paths.clone();
+        bg::run(
+            cx,
+            move || {
+                probes
+                    .iter()
+                    .map(|p| (p.clone(), probe_duration(p.to_str().unwrap_or(""))))
+                    .collect::<Vec<(PathBuf, f32)>>()
+            },
+            |this, durations, _cx| {
+                for (path, dur) in durations {
+                    if let Some(i) = this.concat_files.iter().position(|p| *p == path) {
+                        if let Some(slot) = this.concat_durations.get_mut(i) {
+                            *slot = dur;
+                        }
+                    }
                 }
-            }
-        })
-        .detach();
+                this.concat_status = format!("{} clip(s)", this.concat_files.len());
+            },
+        );
     }
 
     pub(crate) fn move_concat(&mut self, dir: isize) {
@@ -125,68 +143,21 @@ impl CropPreview {
         self.concat_status = "Concatenating…".into();
 
         // Never block the UI thread on ffmpeg: hand the work to a worker thread
-        // and poll its result from the foreground executor so the window keeps
+        // and apply its result from the foreground executor so the window keeps
         // repainting.
-        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-        let worker = result.clone();
-        let list_arg = list_path.clone();
         let out_arg = out.clone();
-        std::thread::spawn(move || {
-            let output = Command::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    list_arg.to_str().unwrap_or("list.txt"),
-                    "-c",
-                    "copy",
-                    "-y",
-                    out_arg.to_str().unwrap_or("concat.mp4"),
-                ])
-                .output();
-            let _ = std::fs::remove_file(&list_arg);
-            let res = match output {
-                Ok(o) if o.status.success() => Ok(()),
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    let lines: Vec<&str> = stderr.lines().rev().take(3).collect();
-                    let tail = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
-                    Err(format!("ffmpeg exited {:?}: {tail}", o.status.code()))
-                }
-                Err(e) => Err(format!("ffmpeg not found: {e}")),
-            };
-            *worker.lock().unwrap() = Some(res);
-        });
-
         let out_label = out.display().to_string();
-        let view = cx.entity();
-        cx.spawn(|_weak, async_cx: &mut gpui::AsyncApp| {
-            let app = async_cx.clone();
-            async move {
-                loop {
-                    gpui::Timer::after(Duration::from_millis(200)).await;
-                    let finished = { result.lock().unwrap().clone() };
-                    let Some(res) = finished else {
-                        continue;
-                    };
-                    let _ = app.update(|cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.concat_exporting = false;
-                            this.concat_status = match res {
-                                Ok(()) => format!("Saved {out_label}"),
-                                Err(e) => format!("Concat failed: {e}"),
-                            };
-                            cx.notify();
-                        });
-                    });
-                    break;
-                }
-            }
-        })
-        .detach();
+        bg::run(
+            cx,
+            move || concat_clips(&list_path, &out_arg),
+            move |this, res, _cx| {
+                this.concat_exporting = false;
+                this.concat_status = match res {
+                    Ok(()) => format!("Saved {out_label}"),
+                    Err(e) => format!("Concat failed: {e}"),
+                };
+            },
+        );
     }
 
     pub(crate) fn render_concat(&mut self, cx: &mut Context<Self>) -> AnyElement {
