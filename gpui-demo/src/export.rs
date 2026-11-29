@@ -151,6 +151,9 @@ fn run_ffmpeg(
 
 impl CropPreview {
     pub(crate) fn start_export(&mut self, cx: &mut Context<Self>, output: PathBuf) {
+        if self.processing {
+            return;
+        }
         let Some(video) = self.video_path.as_ref().map(|v| v.to_string()) else {
             return;
         };

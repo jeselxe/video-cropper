@@ -1,5 +1,4 @@
 use gpui::{div, img, prelude::*, px, rgb, AnyElement, Context, MouseButton};
-use rfd::FileDialog;
 
 use crate::app::CropPreview;
 use crate::model::*;
@@ -401,11 +400,7 @@ impl CropPreview {
                                 .hover(|s| s.bg(rgb(0x2f74e0)))
                                 .child("Export clip")
                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(out) =
-                                        FileDialog::new().add_filter("MP4", &["mp4"]).save_file()
-                                    {
-                                        this.start_export(cx, out);
-                                    }
+                                    this.pick_export_path(cx);
                                 })),
                         ),
                 );

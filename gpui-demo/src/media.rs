@@ -712,12 +712,57 @@ impl CropPreview {
     }
 
     pub(crate) fn pick_video(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video", &["mp4", "mov", "mkv"])
-            .pick_file()
-        {
-            self.open_video(path, cx);
+        let view = cx.entity();
+        cx.spawn(move |_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                // Let the click/key event return before opening the native sheet.
+                gpui::Timer::after(Duration::from_millis(1)).await;
+                let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("Video", &["mp4", "mov", "mkv"])
+                    .pick_file()
+                    .await
+                else {
+                    return;
+                };
+                let path = handle.path().to_path_buf();
+                let _ = app.update(|cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_video(path, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_export_path(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.is_none() {
+            return;
         }
+        let view = cx.entity();
+        cx.spawn(move |_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                gpui::Timer::after(Duration::from_millis(1)).await;
+                let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("MP4", &["mp4"])
+                    .save_file()
+                    .await
+                else {
+                    return;
+                };
+                let path = handle.path().to_path_buf();
+                let _ = app.update(|cx| {
+                    view.update(cx, |this, cx| {
+                        this.start_export(cx, path);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn begin_drag(&mut self, mode: DragMode, x: f32, y: f32, cx: &mut Context<Self>) {

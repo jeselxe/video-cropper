@@ -1,5 +1,4 @@
 use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Keystroke};
-use rfd::FileDialog;
 
 use crate::app::CropPreview;
 use crate::model::*;
@@ -528,18 +527,14 @@ impl CropPreview {
                     if self.video_path.is_none() {
                         return false;
                     }
-                    if let Some(out) = FileDialog::new().add_filter("MP4", &["mp4"]).save_file() {
-                        self.start_export(cx, out);
-                        true
-                    } else {
-                        false
-                    }
+                    self.pick_export_path(cx);
+                    true
                 }
                 Tool::Concat => {
                     if self.concat_files.len() < 2 {
                         return false;
                     }
-                    self.export_concat(cx);
+                    self.pick_concat_export_path(cx);
                     true
                 }
                 Tool::Cover => {

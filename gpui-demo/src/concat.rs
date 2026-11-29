@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context};
-use rfd::FileDialog;
 
 use crate::app::CropPreview;
 use crate::bg;
@@ -93,12 +92,34 @@ fn concat_clips(
 
 impl CropPreview {
     pub(crate) fn add_concat_files(&mut self, cx: &mut Context<Self>) {
-        let Some(paths) = FileDialog::new()
-            .add_filter("Video", &["mp4", "mov", "mkv"])
-            .pick_files()
-        else {
-            return;
-        };
+        let view = cx.entity();
+        cx.spawn(move |_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+                let Some(handles) = rfd::AsyncFileDialog::new()
+                    .add_filter("Video", &["mp4", "mov", "mkv"])
+                    .pick_files()
+                    .await
+                else {
+                    return;
+                };
+                let paths = handles
+                    .iter()
+                    .map(|handle| handle.path().to_path_buf())
+                    .collect::<Vec<_>>();
+                let _ = app.update(|cx| {
+                    view.update(cx, |this, cx| {
+                        this.add_concat_paths(paths, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_concat_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -156,7 +177,7 @@ impl CropPreview {
         self.concat_status = format!("{} clip(s)", self.concat_files.len());
     }
 
-    pub(crate) fn export_concat(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_concat_export_path(&mut self, cx: &mut Context<Self>) {
         if self.concat_exporting {
             return;
         }
@@ -164,9 +185,34 @@ impl CropPreview {
             self.concat_status = "Add at least 2 clips".into();
             return;
         }
-        let Some(out) = FileDialog::new().add_filter("MP4", &["mp4"]).save_file() else {
+        let view = cx.entity();
+        cx.spawn(move |_weak, async_cx: &mut gpui::AsyncApp| {
+            let app = async_cx.clone();
+            async move {
+                gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+                let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("MP4", &["mp4"])
+                    .save_file()
+                    .await
+                else {
+                    return;
+                };
+                let path = handle.path().to_path_buf();
+                let _ = app.update(|cx| {
+                    view.update(cx, |this, cx| {
+                        this.start_concat_export(path, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_concat_export(&mut self, out: PathBuf, cx: &mut Context<Self>) {
+        if self.concat_exporting {
             return;
-        };
+        }
         let manifest = self
             .concat_files
             .iter()
@@ -426,7 +472,7 @@ impl CropPreview {
                                         "Export sequence"
                                     })
                                     .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.export_concat(cx);
+                                        this.pick_concat_export_path(cx);
                                         cx.notify();
                                     })),
                             );
