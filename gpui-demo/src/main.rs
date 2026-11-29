@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod bg;
+mod child;
 mod concat;
 mod cover;
 mod crop;

@@ -6,18 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use crate::child::ChildSession;
 use crate::export::stream_progress_from;
 use crate::media::stream_filter;
 use crate::model::ExportState;
-use crate::preview::{ProxyBuilder, ProxyKey, ProxyRequest, ProxyStatus};
+use crate::preview::{PreviewQuality, ProxyBuilder, ProxyKey, ProxyRequest, ProxyStatus};
 
 const PROXY_PREFIX: &str = "gpui-cropper-proxy-";
 const PROXY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-struct Session {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-}
 
 struct SharedStatus {
     generation: u64,
@@ -28,7 +24,7 @@ struct SharedStatus {
 /// range to the temp directory and reports progress through `ProxyStatus`.
 pub(crate) struct FfmpegProxyBuilder {
     status: Arc<Mutex<SharedStatus>>,
-    session: Option<Session>,
+    session: Option<ChildSession>,
     dir: PathBuf,
 }
 
@@ -78,11 +74,10 @@ impl ProxyBuilder for FfmpegProxyBuilder {
             current.status = ProxyStatus::Preparing { progress: 0 };
             current.generation
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(None));
+        let session = ChildSession::new();
         let status = self.status.clone();
-        let thread_stop = stop.clone();
-        let thread_child = child.clone();
+        let thread_stop = session.stop_flag();
+        let thread_child = session.child_slot();
         let part = output.with_extension("mp4.part");
         thread::spawn(move || {
             run_build(
@@ -95,17 +90,12 @@ impl ProxyBuilder for FfmpegProxyBuilder {
                 thread_child,
             )
         });
-        self.session = Some(Session { stop, child });
+        self.session = Some(session);
     }
 
     fn cancel(&mut self) {
         if let Some(session) = self.session.take() {
-            session.stop.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = session.child.lock() {
-                if let Some(child) = slot.as_mut() {
-                    let _ = child.kill();
-                }
-            }
+            session.stop();
         }
         if let Ok(mut current) = self.status.lock() {
             current.generation = current.generation.wrapping_add(1);
@@ -124,12 +114,7 @@ impl ProxyBuilder for FfmpegProxyBuilder {
 impl Drop for FfmpegProxyBuilder {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            session.stop.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = session.child.lock() {
-                if let Some(child) = slot.as_mut() {
-                    let _ = child.kill();
-                }
-            }
+            session.stop();
         }
     }
 }
@@ -148,7 +133,7 @@ fn run_build(
         return;
     }
     let duration = (request.out_point - request.in_point).max(0.0);
-    let filter = stream_filter(request.crop);
+    let filter = stream_filter(request.crop, PreviewQuality::Full);
     let mut command = Command::new("ffmpeg");
     command
         .args([

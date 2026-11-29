@@ -10,15 +10,13 @@ use gpui::{Context, RenderImage};
 
 use crate::app::CropPreview;
 use crate::bg;
+use crate::child::ChildSession;
 use crate::model::*;
 use crate::preview::{
     FrameRequest, FrameResult, FrameSource, PreviewQuality, RawFrame, SourceProfile, StreamRequest,
-    STREAM_FPS,
+    PREVIEW_FRAME_HEIGHT, PREVIEW_FRAME_WIDTH, STREAM_FPS,
 };
 
-const STREAM_WIDTH: u32 = 640;
-const STREAM_HEIGHT: u32 = 360;
-const STREAM_FRAME_BYTES: usize = (STREAM_WIDTH * STREAM_HEIGHT * 4) as usize;
 const STREAM_QUEUE: usize = 4;
 const TIMELINE_INSET: f32 = 20.0;
 
@@ -30,11 +28,6 @@ pub(crate) struct ProbeMeta {
     pub(crate) identity: String,
 }
 
-struct StreamControl {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-}
-
 /// Production frame source. One worker decodes still frames for seeking and
 /// Pull Frame; a separate short-lived thread streams playback frames. Stream
 /// frames go through a bounded queue so a slow UI drops frames instead of
@@ -43,7 +36,7 @@ pub(crate) struct FfmpegFrameSource {
     still_tx: Sender<FrameRequest>,
     result_tx: SyncSender<FrameResult>,
     rx: Receiver<FrameResult>,
-    stream: Option<StreamControl>,
+    stream: Option<ChildSession>,
 }
 
 impl FfmpegFrameSource {
@@ -91,23 +84,17 @@ impl FrameSource for FfmpegFrameSource {
 
     fn start_stream(&mut self, request: StreamRequest) {
         self.stop_stream();
-        let stop = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(None));
-        let thread_stop = stop.clone();
-        let thread_child = child.clone();
+        let session = ChildSession::new();
+        let thread_stop = session.stop_flag();
+        let thread_child = session.child_slot();
         let result_tx = self.result_tx.clone();
         std::thread::spawn(move || run_stream(request, result_tx, thread_stop, thread_child));
-        self.stream = Some(StreamControl { stop, child });
+        self.stream = Some(session);
     }
 
     fn stop_stream(&mut self) {
-        if let Some(control) = self.stream.take() {
-            control.stop.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = control.child.lock() {
-                if let Some(child) = slot.as_mut() {
-                    let _ = child.kill();
-                }
-            }
+        if let Some(session) = self.stream.take() {
+            session.stop();
         }
     }
 
@@ -128,7 +115,9 @@ fn run_stream(
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
 ) {
-    let filter = stream_filter(request.crop);
+    let (frame_width, frame_height) = stream_size(request.quality);
+    let frame_bytes = (frame_width * frame_height * 4) as usize;
+    let filter = stream_filter(request.crop, request.quality);
     let mut command = Command::new("ffmpeg");
     command
         .args([
@@ -188,14 +177,14 @@ fn run_stream(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let mut bytes = vec![0u8; STREAM_FRAME_BYTES];
+        let mut bytes = vec![0u8; frame_bytes];
         match reader.read_exact(&mut bytes) {
             Ok(()) => {
                 let time = request.start + index as f32 / request.fps.max(1.0);
                 index += 1;
                 let frame = RawFrame {
-                    width: STREAM_WIDTH,
-                    height: STREAM_HEIGHT,
+                    width: frame_width,
+                    height: frame_height,
                     bgra: bytes,
                 };
                 let result = FrameResult {
@@ -243,7 +232,15 @@ fn run_stream(
     }
 }
 
-pub(crate) fn stream_filter(crop: Option<CropRect>) -> String {
+fn stream_size(quality: PreviewQuality) -> (u32, u32) {
+    match quality {
+        PreviewQuality::Full => (PREVIEW_FRAME_WIDTH, PREVIEW_FRAME_HEIGHT),
+        PreviewQuality::Fast => (PREVIEW_FRAME_WIDTH / 2, PREVIEW_FRAME_HEIGHT / 2),
+    }
+}
+
+pub(crate) fn stream_filter(crop: Option<CropRect>, quality: PreviewQuality) -> String {
+    let (width, height) = stream_size(quality);
     let mut filters = vec![format!("fps={STREAM_FPS}")];
     if let Some(crop) = crop {
         let x = (crop.x.max(0.0) as u32) & !1;
@@ -253,10 +250,10 @@ pub(crate) fn stream_filter(crop: Option<CropRect>) -> String {
         filters.push(format!("crop={w}:{h}:{x}:{y}"));
     }
     filters.push(format!(
-        "scale={STREAM_WIDTH}:{STREAM_HEIGHT}:force_original_aspect_ratio=decrease"
+        "scale={width}:{height}:force_original_aspect_ratio=decrease"
     ));
     filters.push(format!(
-        "pad={STREAM_WIDTH}:{STREAM_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
+        "pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
     ));
     filters.join(",")
 }
@@ -394,6 +391,7 @@ impl CropPreview {
         self.proxy_status = crate::preview::ProxyStatus::Unknown;
         self.source_error = None;
         self.replace_frame_image(None, cx);
+        self.preview_quality = PreviewQuality::Full;
         self.engine.set_preview_quality(PreviewQuality::Full);
         self.engine.load(&display);
         self.ensure_frame_poller(cx);
@@ -460,6 +458,17 @@ impl CropPreview {
     pub(crate) fn adjust_volume(&mut self, delta: f32) {
         self.volume = (self.volume + delta).clamp(0.0, 1.0);
         self.engine.set_volume(self.volume);
+    }
+
+    pub(crate) fn toggle_preview_quality(&mut self, cx: &mut Context<Self>) {
+        self.preview_quality = match self.preview_quality {
+            PreviewQuality::Full => PreviewQuality::Fast,
+            PreviewQuality::Fast => PreviewQuality::Full,
+        };
+        self.engine.set_preview_quality(self.preview_quality);
+        if !self.engine.is_playing() && self.can_transport() {
+            self.request_frame(self.current_time, cx);
+        }
     }
 
     pub(crate) fn pause_playback(&mut self, cx: &mut Context<Self>) {

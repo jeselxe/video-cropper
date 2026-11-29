@@ -9,6 +9,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 
+use crate::child::ChildSession;
 use crate::preview::{AudioRequest, AudioSink, AudioStatus};
 
 const READ_CHUNK_BYTES: usize = 4096;
@@ -28,11 +29,6 @@ struct Shared {
     session: u64,
 }
 
-struct Session {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-}
-
 /// System-output audio adapter: ffmpeg decodes PCM into a bounded ring and the
 /// cpal callback drains it. The callback always runs, emitting silence until a
 /// session is playing.
@@ -41,7 +37,7 @@ pub(crate) struct CpalAudioSink {
     /// Kept alive for as long as the sink exists; cpal stops the stream when
     /// it is dropped.
     _stream: Option<Stream>,
-    session: Option<Session>,
+    session: Option<ChildSession>,
     device_error: Option<String>,
 }
 
@@ -97,12 +93,7 @@ impl CpalAudioSink {
 
     fn stop_session(&mut self) {
         if let Some(session) = self.session.take() {
-            session.stop.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = session.child.lock() {
-                if let Some(child) = slot.as_mut() {
-                    let _ = child.kill();
-                }
-            }
+            session.stop();
         }
     }
 }
@@ -127,11 +118,10 @@ impl AudioSink for CpalAudioSink {
             state.session = state.session.wrapping_add(1);
             (state.sample_rate, state.session)
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(None));
+        let session = ChildSession::new();
         let shared = self.shared.clone();
-        let thread_stop = stop.clone();
-        let thread_child = child.clone();
+        let thread_stop = session.stop_flag();
+        let thread_child = session.child_slot();
         thread::spawn(move || {
             run_decoder(
                 request,
@@ -142,7 +132,7 @@ impl AudioSink for CpalAudioSink {
                 thread_child,
             )
         });
-        self.session = Some(Session { stop, child });
+        self.session = Some(session);
     }
 
     fn stop(&mut self) {
@@ -181,7 +171,9 @@ impl AudioSink for CpalAudioSink {
 impl Drop for CpalAudioSink {
     fn drop(&mut self) {
         self.stop_session();
-        let mut state = self.shared.lock().unwrap();
+        let Ok(mut state) = self.shared.lock() else {
+            return;
+        };
         state.playing = false;
         state.samples.clear();
     }

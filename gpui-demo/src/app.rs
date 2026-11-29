@@ -21,6 +21,7 @@ pub(crate) struct CropPreview {
     pub(crate) audio_status: crate::preview::AudioStatus,
     pub(crate) proxy_status: crate::preview::ProxyStatus,
     pub(crate) source_error: Option<String>,
+    pub(crate) preview_quality: crate::preview::PreviewQuality,
     pub(crate) audio_muted: bool,
     pub(crate) volume: f32,
     pub(crate) frame_image: Option<Arc<gpui::RenderImage>>,
@@ -85,6 +86,7 @@ impl CropPreview {
             audio_status: crate::preview::AudioStatus::Silent,
             proxy_status: crate::preview::ProxyStatus::Unknown,
             source_error: None,
+            preview_quality: crate::preview::PreviewQuality::Full,
             audio_muted: false,
             volume: 1.0,
             frame_image: None,
@@ -272,10 +274,11 @@ impl gpui::Render for CropPreview {
                         format!("Exporting… {:.0}%", export_progress * 100.0)
                     } else if self.concat_exporting {
                         format!("Concatenating… {:.0}%", export_progress * 100.0)
-                    } else if let crate::preview::ProxyStatus::Preparing { progress } =
-                        self.proxy_status
-                    {
-                        format!("Building preview… {progress}%")
+                    } else if matches!(
+                        self.proxy_status,
+                        crate::preview::ProxyStatus::Preparing { .. }
+                    ) {
+                        self.proxy_status.label()
                     } else if let Some(error) = &self.source_error {
                         format!("Source error: {error}")
                     } else if let crate::preview::PreviewState::Error(message) = self.engine.state()

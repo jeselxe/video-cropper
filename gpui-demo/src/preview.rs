@@ -15,6 +15,8 @@ const STREAM_EPSILON: f32 = 0.5 / STREAM_FPS;
 /// Bound on frames held ahead of the playhead. Beyond this the oldest frames
 /// are dropped so a slow decoder cannot grow memory without limit.
 const MAX_AHEAD: usize = 8;
+pub(crate) const PREVIEW_FRAME_WIDTH: u32 = 640;
+pub(crate) const PREVIEW_FRAME_HEIGHT: u32 = 360;
 
 /// Still frames are cached at 100 ms resolution; scrubbing repeatedly over the
 /// same moment should not decode it again.
@@ -56,6 +58,7 @@ pub(crate) struct StreamRequest {
     pub(crate) end: f32,
     pub(crate) crop: Option<CropRect>,
     pub(crate) fps: f32,
+    pub(crate) quality: PreviewQuality,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +179,8 @@ pub(crate) struct ProxyKey {
     pub(crate) crop: Option<(i32, i32, i32, i32)>,
     pub(crate) in_ms: i64,
     pub(crate) out_ms: i64,
+    pub(crate) preview_width: u32,
+    pub(crate) preview_height: u32,
 }
 
 impl ProxyKey {
@@ -246,7 +251,7 @@ fn crop_key(crop: Option<CropRect>) -> Option<(i32, i32, i32, i32)> {
 
 #[derive(Clone, PartialEq, Eq)]
 struct CacheKey {
-    path: String,
+    source: String,
     crop: Option<(i32, i32, i32, i32)>,
     quality: PreviewQuality,
     time_step: i64,
@@ -270,6 +275,52 @@ pub(crate) struct PreviewUpdate {
     pub(crate) dropped_frames: u32,
     pub(crate) audio: AudioStatus,
     pub(crate) proxy: ProxyStatus,
+}
+
+impl AudioStatus {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            AudioStatus::Silent => "Silent".into(),
+            AudioStatus::Starting => "Starting…".into(),
+            AudioStatus::Playing => "Playing".into(),
+            AudioStatus::Unavailable(message) => message.clone(),
+        }
+    }
+}
+
+impl ProxyStatus {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            ProxyStatus::Unknown | ProxyStatus::NotNeeded => "Direct".into(),
+            ProxyStatus::Required => "Proxy required".into(),
+            ProxyStatus::Preparing { progress } => format!("Building preview {progress}%"),
+            ProxyStatus::Ready { .. } => {
+                format!("Proxy {}×{}", PREVIEW_FRAME_WIDTH, PREVIEW_FRAME_HEIGHT)
+            }
+            ProxyStatus::Failed(message) => message.clone(),
+            ProxyStatus::Cancelled => "Direct (build cancelled)".into(),
+        }
+    }
+}
+
+impl PreviewQuality {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            PreviewQuality::Full => "Full",
+            PreviewQuality::Fast => "Fast",
+        }
+    }
+}
+
+impl PreviewState {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            PreviewState::Empty => "No source".into(),
+            PreviewState::Loading => "Loading…".into(),
+            PreviewState::Ready => "Ready".into(),
+            PreviewState::Error(message) => message.clone(),
+        }
+    }
 }
 
 /// A decode that never answers must not leave the preview saying "Loading"
@@ -447,11 +498,18 @@ impl PreviewEngine {
             self.clear_cache();
             self.invalidate_proxy();
         }
-        if self.playing && self.position < self.range_start {
+        self.clamp_playback_to_range();
+    }
+
+    fn clamp_playback_to_range(&mut self) {
+        if !self.playing {
+            return;
+        }
+        if self.position < self.range_start {
             self.position = self.range_start;
             self.restart_playback_source();
         }
-        if self.playing && self.position >= self.range_end {
+        if self.position >= self.range_end {
             self.position = self.range_end;
             if self.looping {
                 self.restart_at_in();
@@ -478,6 +536,7 @@ impl PreviewEngine {
             return;
         }
         self.proxy.cancel();
+        self.clear_cache();
         self.proxy_path = None;
         self.proxy_key = None;
         self.proxy_required = profile.needs_proxy();
@@ -533,6 +592,9 @@ impl PreviewEngine {
         if self.quality != quality {
             self.quality = quality;
             self.clear_cache();
+            if self.playing {
+                self.restart_playback_source();
+            }
         }
     }
 
@@ -554,7 +616,12 @@ impl PreviewEngine {
 
     fn cache_key(&self, time: f32, quality: PreviewQuality) -> CacheKey {
         CacheKey {
-            path: self.path.clone().unwrap_or_default(),
+            source: self
+                .profile
+                .as_ref()
+                .map(|profile| profile.identity.clone())
+                .or_else(|| self.path.clone())
+                .unwrap_or_default(),
             crop: crop_key(self.crop),
             quality,
             time_step: (time.max(0.0) / CACHE_TIME_STEP).round() as i64,
@@ -715,7 +782,7 @@ impl PreviewEngine {
         }
         self.hold_position = false;
         self.cache_delivery = None;
-        self.issue_request();
+        self.issue_request_with_quality(self.position, PreviewQuality::Full);
     }
 
     fn start_audio(&mut self) {
@@ -821,6 +888,7 @@ impl PreviewEngine {
             end: (self.range_end - offset).max(0.0),
             crop,
             fps: STREAM_FPS,
+            quality: self.request_quality(),
         });
     }
 
@@ -851,6 +919,8 @@ impl PreviewEngine {
             crop: crop_key(self.crop),
             in_ms: (self.range_start.max(0.0) * 1000.0).round() as i64,
             out_ms: (self.range_end.max(0.0) * 1000.0).round() as i64,
+            preview_width: PREVIEW_FRAME_WIDTH,
+            preview_height: PREVIEW_FRAME_HEIGHT,
         };
         if self.proxy_key.as_ref() == Some(&key) {
             return;
@@ -982,6 +1052,10 @@ impl PreviewEngine {
     }
 
     fn issue_request_at(&mut self, time: f32) {
+        self.issue_request_with_quality(time, self.request_quality());
+    }
+
+    fn issue_request_with_quality(&mut self, time: f32, quality: PreviewQuality) {
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -989,7 +1063,6 @@ impl PreviewEngine {
         self.pending = true;
         self.requested_at = Some(self.clock.now());
         self.state = PreviewState::Loading;
-        let quality = self.request_quality();
         self.still_key = Some(self.cache_key(time, quality));
         self.source.request_still(FrameRequest {
             seq: self.seq,
@@ -2037,6 +2110,74 @@ mod tests {
         assert!(engine.current_frame().is_none());
         assert_eq!(engine.state(), &PreviewState::Loading);
         assert_eq!(requests(&script).last().unwrap().path, "second.mp4");
+    }
+
+    #[test]
+    fn playback_quality_is_carried_into_stream_requests() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.set_preview_quality(PreviewQuality::Fast);
+        engine.play();
+
+        assert_eq!(
+            streams(&script).last().unwrap().quality,
+            PreviewQuality::Fast
+        );
+    }
+
+    #[test]
+    fn changing_quality_while_playing_restarts_the_stream() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.play();
+        assert_eq!(streams(&script).len(), 1);
+
+        engine.set_preview_quality(PreviewQuality::Fast);
+
+        assert!(engine.is_playing());
+        assert_eq!(streams(&script).len(), 2);
+        assert_eq!(
+            streams(&script).last().unwrap().quality,
+            PreviewQuality::Fast
+        );
+    }
+
+    #[test]
+    fn pull_frame_forces_a_full_quality_still_while_scrubbing() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_scrubbing(true);
+        engine.seek(2.0);
+        assert_eq!(
+            requests(&script).last().unwrap().quality,
+            PreviewQuality::Fast
+        );
+
+        engine.refresh();
+
+        assert_eq!(
+            requests(&script).last().unwrap().quality,
+            PreviewQuality::Full
+        );
+    }
+
+    #[test]
+    fn changing_profile_identity_clears_the_frame_cache() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_profile(profile(1920, 1080, "h264", "identity-a"));
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.set_profile(profile(1920, 1080, "h264", "identity-b"));
+        engine.set_profile(profile(1920, 1080, "h264", "identity-a"));
+        engine.seek(1.0);
+
+        assert_eq!(requests(&script).len(), 3);
     }
 
     // ---- scrubbing cache -----------------------------------------------
