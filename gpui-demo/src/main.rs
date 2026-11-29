@@ -4,6 +4,7 @@ mod concat;
 mod cover;
 mod crop;
 mod export;
+mod keys;
 mod media;
 mod model;
 mod utils;
@@ -41,42 +42,18 @@ fn main() {
         let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         cx.observe_keystrokes(move |event, _window, cx| {
             let _ = view.update(cx, |this, cx| {
-                let Some(field) = this.cover_edit_field else {
+                // A focused score/matchday field owns the keyboard until it is
+                // dismissed, so digits never reach the global shortcuts.
+                if this.cover_edit_field.is_some() {
+                    if this.apply_score_keystroke(&event.keystroke) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let Some(command) = keys::resolve(&event.keystroke) else {
                     return;
                 };
-                let mut changed = false;
-                if event.keystroke.key == "escape" {
-                    this.cover_edit_field = None;
-                    changed = true;
-                } else if event.keystroke.key == "backspace" {
-                    match field {
-                        0 => this.cover_home_score /= 10,
-                        1 => this.cover_away_score /= 10,
-                        _ => this.cover_matchday = (this.cover_matchday / 10).max(1),
-                    }
-                    changed = true;
-                } else if let Some(text) = &event.keystroke.key_char {
-                    for ch in text.chars() {
-                        if let Some(d) = ch.to_digit(10) {
-                            match field {
-                                0 => {
-                                    this.cover_home_score =
-                                        this.cover_home_score.saturating_mul(10).saturating_add(d)
-                                }
-                                1 => {
-                                    this.cover_away_score =
-                                        this.cover_away_score.saturating_mul(10).saturating_add(d)
-                                }
-                                _ => {
-                                    this.cover_matchday =
-                                        this.cover_matchday.saturating_mul(10).saturating_add(d)
-                                }
-                            }
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
+                if this.handle_command(command, cx) {
                     cx.notify();
                 }
             });

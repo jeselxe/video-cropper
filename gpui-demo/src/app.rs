@@ -236,19 +236,7 @@ impl gpui::Render for CropPreview {
                     } else if self.concat_exporting {
                         format!("Concatenating… {:.0}%", export_progress * 100.0)
                     } else {
-                        match self.active_tool {
-                            Tool::Crop => {
-                                "Drag the crop box or its handles · Click the timeline to seek"
-                                    .to_string()
-                            }
-                            Tool::Concat => {
-                                "Add clips, order the sequence, then export".to_string()
-                            }
-                            Tool::Cover => {
-                                "Set match details, generate the cover, then open the output folder"
-                                    .to_string()
-                            }
-                        }
+                        crate::keys::hint(self.active_tool).to_string()
                     }),
             )
             .child(overlay)

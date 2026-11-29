@@ -294,6 +294,32 @@ impl CropPreview {
         self.current_time = t;
     }
 
+    /// Jump the playhead and refresh the preview frame (Crop tab only, so
+    /// scrubbing shortcuts do not spin up ffmpeg from other tabs).
+    pub(crate) fn seek_to(&mut self, time: f32, cx: &mut Context<Self>) {
+        if self.video_path.is_none() {
+            return;
+        }
+        self.current_time = time.clamp(0.0, self.duration);
+        if self.active_tool == Tool::Crop {
+            self.request_frame(self.current_time, cx);
+        }
+    }
+
+    pub(crate) fn seek_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let target = self.current_time + delta;
+        self.seek_to(target, cx);
+    }
+
+    pub(crate) fn pick_video(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Video", &["mp4", "mov", "mkv"])
+            .pick_file()
+        {
+            self.open_video(path, cx);
+        }
+    }
+
     pub(crate) fn begin_drag(&mut self, mode: DragMode, x: f32, y: f32) {
         self.drag_mode = mode;
         self.drag_last = Some((x, y));

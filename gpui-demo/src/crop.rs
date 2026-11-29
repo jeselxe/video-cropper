@@ -262,14 +262,7 @@ impl CropPreview {
                             cx,
                             "Open video…",
                             "select-video",
-                            |t, _, cx| {
-                                if let Some(path) = FileDialog::new()
-                                    .add_filter("Video", &["mp4", "mov", "mkv"])
-                                    .pick_file()
-                                {
-                                    t.open_video(path, cx);
-                                }
-                            },
+                            |t, _, cx| t.pick_video(cx),
                         ))),
                 )
                 .child(

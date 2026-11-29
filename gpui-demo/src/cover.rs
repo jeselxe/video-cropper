@@ -161,6 +161,52 @@ impl CropPreview {
         );
     }
 
+    /// Digits, backspace and escape while a score/matchday field is focused.
+    /// Returns whether anything changed.
+    pub(crate) fn apply_score_keystroke(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        let Some(field) = self.cover_edit_field else {
+            return false;
+        };
+        let key = keystroke.key.as_str();
+        if key == "escape" || key == "enter" || key == "return" {
+            self.cover_edit_field = None;
+            return true;
+        }
+        if key == "backspace" || key == "delete" {
+            match field {
+                0 => self.cover_home_score /= 10,
+                1 => self.cover_away_score /= 10,
+                _ => self.cover_matchday = (self.cover_matchday / 10).max(1),
+            }
+            return true;
+        }
+        // Shortcuts must not swallow digits: while editing, only digits count.
+        let Some(text) = &keystroke.key_char else {
+            return false;
+        };
+        let mut changed = false;
+        for ch in text.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                match field {
+                    0 => {
+                        self.cover_home_score =
+                            self.cover_home_score.saturating_mul(10).saturating_add(d)
+                    }
+                    1 => {
+                        self.cover_away_score =
+                            self.cover_away_score.saturating_mul(10).saturating_add(d)
+                    }
+                    _ => {
+                        self.cover_matchday =
+                            self.cover_matchday.saturating_mul(10).saturating_add(d)
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn render_team_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let home_menu = self.cover_team_menu.unwrap_or(true);
         let count = self.cover_teams.len();
