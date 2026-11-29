@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::Context;
+use gpui::{Context, RenderImage};
 
 use crate::app::CropPreview;
 use crate::bg;
 use crate::model::*;
+use crate::preview::{FrameRequest, FrameResult, FrameSource, RawFrame};
 
 pub(crate) struct ProbeMeta {
     pub(crate) w: f32,
@@ -16,60 +17,65 @@ pub(crate) struct ProbeMeta {
     pub(crate) duration: f32,
 }
 
-pub(crate) struct FrameResult {
-    pub(crate) seq: u64,
-    pub(crate) path: Option<PathBuf>,
-    pub(crate) time: f32,
+/// Production frame source: one worker thread runs `ffmpeg` for the newest
+/// request and hands back raw BGRA pixels. Requests that queue up while a
+/// decode is busy are coalesced to the newest playhead position.
+pub(crate) struct FfmpegFrameSource {
+    tx: Sender<FrameRequest>,
+    rx: Receiver<FrameResult>,
 }
 
-struct FrameJob {
-    seq: u64,
-    path: String,
-    time: f32,
-}
-
-/// Single worker thread that renders preview frames one at a time.
-///
-/// Requests are coalesced: when several scrubs queue up while ffmpeg is busy,
-/// only the newest playhead position is decoded.
-pub(crate) struct FrameWorker {
-    tx: Sender<FrameJob>,
-    pub(crate) latest: Arc<Mutex<Option<FrameResult>>>,
-}
-
-impl FrameWorker {
+impl FfmpegFrameSource {
     pub(crate) fn new() -> Self {
-        let (tx, rx): (Sender<FrameJob>, Receiver<FrameJob>) = mpsc::channel();
-        let latest: Arc<Mutex<Option<FrameResult>>> = Arc::new(Mutex::new(None));
-        let shared = latest.clone();
+        let (tx, job_rx) = mpsc::channel::<FrameRequest>();
+        let (result_tx, rx) = mpsc::channel::<FrameResult>();
         std::thread::spawn(move || {
-            while let Ok(mut job) = rx.recv() {
-                loop {
-                    match rx.try_recv() {
-                        Ok(newer) => job = newer,
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                    }
+            while let Ok(mut job) = job_rx.recv() {
+                while let Ok(newer) = job_rx.try_recv() {
+                    job = newer;
                 }
-                let frame = extract_frame_at(&job.path, job.time);
-                if let Ok(mut slot) = shared.lock() {
-                    *slot = Some(FrameResult {
+                let result = match extract_frame_at(&job.path, job.time) {
+                    Ok(frame) => FrameResult {
                         seq: job.seq,
-                        path: frame,
                         time: job.time,
-                    });
+                        frame: Some(frame),
+                        error: None,
+                    },
+                    Err(error) => FrameResult {
+                        seq: job.seq,
+                        time: job.time,
+                        frame: None,
+                        error: Some(error),
+                    },
+                };
+                if result_tx.send(result).is_err() {
+                    break;
                 }
             }
         });
-        Self { tx, latest }
+        Self { tx, rx }
+    }
+}
+
+impl FrameSource for FfmpegFrameSource {
+    fn request(&mut self, request: FrameRequest) {
+        let _ = self.tx.send(request);
     }
 
-    fn request(&self, seq: u64, path: &str, time: f32) {
-        let _ = self.tx.send(FrameJob {
-            seq,
-            path: path.to_string(),
-            time,
-        });
+    fn poll(&mut self) -> Option<FrameResult> {
+        self.rx.try_recv().ok()
     }
+}
+
+/// Convert raw BGRA pixels into the image type gpui uploads to its atlas.
+/// The bytes are already in the order gpui expects, so no channel swap occurs.
+pub(crate) fn raw_to_render_image(frame: &RawFrame) -> Option<Arc<RenderImage>> {
+    let expected = frame.width as usize * frame.height as usize * 4;
+    if frame.width == 0 || frame.height == 0 || frame.bgra.len() != expected {
+        return None;
+    }
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.clone())?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 fn probe_meta(path: &str) -> Option<ProbeMeta> {
@@ -108,17 +114,13 @@ fn probe_meta(path: &str) -> Option<ProbeMeta> {
     })
 }
 
-fn extract_frame_at(video: &str, time: f32) -> Option<PathBuf> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let out = std::env::temp_dir().join(format!("gpui-cropper-preview-{stamp}.png"));
-    let status = Command::new("ffmpeg")
+fn extract_frame_at(video: &str, time: f32) -> Result<RawFrame, String> {
+    let output = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
+            "-nostdin",
             "-y",
             "-ss",
             &format!("{time:.3}"),
@@ -128,32 +130,56 @@ fn extract_frame_at(video: &str, time: f32) -> Option<PathBuf> {
             "1",
             "-vf",
             "scale=1280:-2:force_original_aspect_ratio=decrease",
-            "-update",
-            "1",
-            "-q:v",
-            "3",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
             "-an",
             "-sn",
             "-dn",
-            out.to_str().unwrap_or("preview.png"),
+            "pipe:1",
         ])
-        .status();
-    if status.map(|s| s.success()).unwrap_or(false) {
-        Some(out)
-    } else {
-        None
+        .output()
+        .map_err(|error| format!("Could not start ffmpeg: {error}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("ffmpeg exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
     }
+
+    const WIDTH: usize = 1280;
+    let row = WIDTH * 4;
+    if output.stdout.is_empty() {
+        return Err("ffmpeg returned no preview frame".into());
+    }
+    if output.stdout.len() % row != 0 {
+        return Err("ffmpeg returned an unexpected frame size".into());
+    }
+    let height = output.stdout.len() / row;
+    Ok(RawFrame {
+        width: WIDTH as u32,
+        height: height as u32,
+        bgra: output.stdout,
+    })
 }
 
 impl CropPreview {
     /// Load a video without blocking the UI: metadata is probed off-thread and
-    /// the first frame is requested through the frame worker.
+    /// the engine asks the frame source for the first frame.
     pub(crate) fn open_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let display = path.display().to_string();
         self.video_path = Some(display.clone().into());
         self.video_w = 0.0;
         self.video_h = 0.0;
-        self.frame_path = None;
+        self.current_time = 0.0;
+        self.replace_frame_image(None, cx);
+        self.engine.load(&display);
+        self.ensure_frame_poller(cx);
         self.export_status = "Loading…".into();
 
         let probe_path = display.clone();
@@ -185,68 +211,85 @@ impl CropPreview {
                 }
             },
         );
-
-        self.request_frame(0.0, cx);
     }
 
-    /// Ask for a preview frame at `time`. Cheap to call from a click handler:
-    /// the actual decode happens on the frame worker.
+    /// Ask the engine for a preview frame at `time`. Cheap to call from a click
+    /// handler: the decode happens on the frame-source worker.
     pub(crate) fn request_frame(&mut self, time: f32, cx: &mut Context<Self>) {
-        let Some(video) = self.video_path.clone() else {
+        if self.video_path.is_none() {
             return;
-        };
-        self.frame_seq += 1;
-        let seq = self.frame_seq;
-        self.frame_worker.request(seq, video.as_str(), time);
-        if !self.frame_polling {
-            self.frame_polling = true;
-            self.spawn_frame_poller(cx);
         }
+        self.current_time = time;
+        self.engine.seek(time);
+        self.ensure_frame_poller(cx);
     }
 
-    fn spawn_frame_poller(&mut self, cx: &mut Context<Self>) {
-        let latest = self.frame_worker.latest.clone();
+    /// Force a fresh decode at the current playhead (the Pull Frame action).
+    pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.is_none() {
+            return;
+        }
+        self.engine.refresh();
+        self.ensure_frame_poller(cx);
+    }
+
+    fn ensure_frame_poller(&mut self, cx: &mut Context<Self>) {
+        if self.frame_polling {
+            return;
+        }
+        self.frame_polling = true;
         let view = cx.entity();
         cx.spawn(move |_weak, async_cx: &mut gpui::AsyncApp| {
             let app = async_cx.clone();
             async move {
-                let mut applied = 0u64;
-                // Back off while idle so a parked preview does not wake the
-                // executor 12 times a second forever.
-                let mut wait_ms = 60u64;
                 loop {
-                    gpui::Timer::after(Duration::from_millis(wait_ms)).await;
-                    let ready = { latest.lock().ok().and_then(|mut guard| guard.take()) };
-                    let Some(frame) = ready else {
-                        wait_ms = (wait_ms * 2).min(250);
-                        continue;
-                    };
-                    wait_ms = 60;
-                    if frame.seq <= applied {
-                        continue;
-                    }
-                    applied = frame.seq;
-                    let ok = app
+                    gpui::Timer::after(Duration::from_millis(30)).await;
+                    let mut stop = false;
+                    let applied = app
                         .update(|cx| {
                             view.update(cx, |this, cx| {
-                                // A newer scrub already went out: skip this frame.
-                                if frame.seq == this.frame_seq {
-                                    if let Some(path) = frame.path {
-                                        this.frame_path = Some(path);
-                                        this.current_time = frame.time;
+                                let previous = this.engine.state().clone();
+                                let update = this.engine.tick();
+                                let mut changed = previous != update.state;
+                                if (this.current_time - update.position).abs() > f32::EPSILON {
+                                    this.current_time = update.position;
+                                    changed = true;
+                                }
+                                if let Some(raw) = update.frame {
+                                    if let Some(image) = raw_to_render_image(&raw) {
+                                        this.replace_frame_image(Some(image), cx);
+                                        changed = true;
                                     }
                                 }
-                                cx.notify();
+                                if changed {
+                                    cx.notify();
+                                }
+                                if !this.engine.is_pending() {
+                                    this.frame_polling = false;
+                                    stop = true;
+                                }
                             });
                         })
                         .is_ok();
-                    if !ok {
+                    if !applied || stop {
                         break;
                     }
                 }
             }
         })
         .detach();
+    }
+
+    /// Replace the displayed frame and release the previous GPU image.
+    pub(crate) fn replace_frame_image(
+        &mut self,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = self.frame_image.take() {
+            cx.drop_image(old, None);
+        }
+        self.frame_image = image;
     }
 
     pub(crate) fn scale(&self) -> f32 {

@@ -21,9 +21,22 @@ impl CropPreview {
         let crop_w = self.crop.w * s;
         let crop_h = self.crop.h * s;
 
-        let preview = if let Some(path) = &self.frame_path {
-            div().child(img(path.clone()).w(px(PREVIEW_W)).h(px(PREVIEW_H)))
+        let preview = if let Some(image) = self.frame_image.clone() {
+            div().child(img(image).w(px(PREVIEW_W)).h(px(PREVIEW_H)))
         } else {
+            let (title, detail) = match self.engine.state() {
+                crate::preview::PreviewState::Loading => (
+                    "Loading preview…".to_string(),
+                    "Decoding a frame at the current time.".to_string(),
+                ),
+                crate::preview::PreviewState::Error(error) => {
+                    ("Preview unavailable".to_string(), error.clone())
+                }
+                _ => (
+                    "No frame loaded".to_string(),
+                    "Open a match file, then pull a frame at the current time.".to_string(),
+                ),
+            };
             div()
                 .w(px(PREVIEW_W))
                 .h(px(PREVIEW_H))
@@ -33,17 +46,8 @@ impl CropPreview {
                 .justify_center()
                 .gap_2()
                 .text_color(rgb(MUTED))
-                .child(
-                    div()
-                        .text_lg()
-                        .text_color(rgb(TEXT))
-                        .child("No frame loaded"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .child("Open a match file, then pull a frame at the current time."),
-                )
+                .child(div().text_lg().text_color(rgb(TEXT)).child(title))
+                .child(div().text_sm().child(detail))
         };
 
         let start_px = self.start / self.duration * PREVIEW_W;
@@ -225,8 +229,7 @@ impl CropPreview {
                         t.end = t.current_time.max(t.start + 0.25)
                     }))
                     .child(w::button_cx(cx, "Frame", "frame-now", |t, _, cx| {
-                        let time = t.current_time;
-                        t.request_frame(time, cx);
+                        t.refresh_frame(cx);
                     }))
                     .child(w::button(cx, "Play Preview", "play-preview", |t, _| {
                         t.play_external_preview();

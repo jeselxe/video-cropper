@@ -7,6 +7,7 @@ mod export;
 mod keys;
 mod media;
 mod model;
+mod preview;
 mod utils;
 mod widgets;
 

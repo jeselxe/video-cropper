@@ -2195,6 +2195,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui",
+ "image",
  "rfd",
  "serde",
  "serde_json",

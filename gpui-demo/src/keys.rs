@@ -526,7 +526,7 @@ impl CropPreview {
 
             Command::PullFrame => {
                 if self.video_path.is_some() {
-                    self.request_frame(self.current_time, cx);
+                    self.refresh_frame(cx);
                     true
                 } else {
                     false
