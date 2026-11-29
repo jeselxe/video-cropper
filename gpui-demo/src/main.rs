@@ -27,9 +27,18 @@ fn main() {
         let cover_backgrounds = load_cover_backgrounds();
         let today = chrono::Local::now().format("%d/%m/%Y").to_string();
         // The crop/concat layouts need 640 px of preview + a 12 px gap + a
-        // 300 px inspector + 12 px page padding; 1200 leaves the preview
-        // column some slack instead of squeezing the inspector.
-        let bounds = Bounds::centered(None, size(px(1200.), px(980.0)), cx);
+        // 300 px inspector + page padding; 1200 leaves the preview column
+        // some slack. Clamp the height to the display so the status footer is
+        // never pushed below the visible screen.
+        let available = cx
+            .primary_display()
+            .map(|display| display.bounds().size)
+            .unwrap_or(size(px(1200.), px(980.)));
+        let display_width: f32 = available.width.into();
+        let display_height: f32 = available.height.into();
+        let width = (display_width - 80.0).clamp(1000.0, 1200.0);
+        let height = (display_height - 100.0).clamp(720.0, 900.0);
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let window = cx
             .open_window(
                 WindowOptions {

@@ -139,11 +139,11 @@ impl CropPreview {
 impl gpui::Render for CropPreview {
     fn render(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
         let body = match self.active_tool {
-            Tool::Crop => self.render_crop(cx),
+            Tool::Crop => self.render_crop(window, cx),
             Tool::Concat => self.render_concat(cx),
             Tool::Cover => self.render_cover(cx),
         };

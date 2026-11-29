@@ -1,4 +1,4 @@
-use gpui::{div, img, prelude::*, px, rgb, AnyElement, Context, MouseButton};
+use gpui::{div, img, prelude::*, px, rgb, AnyElement, Context, MouseButton, Window};
 
 use crate::app::CropPreview;
 use crate::model::*;
@@ -6,7 +6,14 @@ use crate::utils::format_time;
 use crate::widgets as w;
 
 impl CropPreview {
-    pub(crate) fn render_crop(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_crop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The shell reserves 52 px for the header, 3 px for progress, 28 px
+        // for the footer and 12 px of page padding above and below the body.
+        let body_height = (f32::from(window.viewport_size().height) - 107.0).max(320.0);
         let file_name = self
             .video_path
             .as_ref()
@@ -231,6 +238,7 @@ impl CropPreview {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .opacity(if self.can_transport() { 1.0 } else { 0.4 })
@@ -415,7 +423,7 @@ impl CropPreview {
         div()
             .flex()
             .gap_3()
-            .size_full()
+            .h(px(body_height))
             .child(
                 div()
                     .flex_1()
