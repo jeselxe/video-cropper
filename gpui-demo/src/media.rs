@@ -392,6 +392,7 @@ impl CropPreview {
         self.dropped_frames = 0;
         self.scrubbing = false;
         self.proxy_status = crate::preview::ProxyStatus::Unknown;
+        self.source_error = None;
         self.replace_frame_image(None, cx);
         self.engine.set_preview_quality(PreviewQuality::Full);
         self.engine.load(&display);
@@ -434,6 +435,7 @@ impl CropPreview {
                 }
                 None => {
                     this.export_status = format!("Could not probe {display}");
+                    this.source_error = Some(format!("Could not open {display}"));
                 }
             },
         );
@@ -442,7 +444,7 @@ impl CropPreview {
     /// Ask the engine for a preview frame at `time`. Cheap to call from a click
     /// handler: the decode happens on the frame-source worker.
     pub(crate) fn request_frame(&mut self, time: f32, cx: &mut Context<Self>) {
-        if self.video_path.is_none() {
+        if !self.can_transport() {
             return;
         }
         self.current_time = time;
@@ -472,6 +474,10 @@ impl CropPreview {
         self.ensure_frame_poller(cx);
     }
 
+    pub(crate) fn sync_range(&mut self) {
+        self.engine.set_range(self.start, self.end);
+    }
+
     pub(crate) fn toggle_loop(&mut self) {
         self.looping = !self.looping;
         self.engine.set_looping(self.looping);
@@ -482,9 +488,16 @@ impl CropPreview {
         self.ensure_frame_poller(cx);
     }
 
+    pub(crate) fn can_transport(&self) -> bool {
+        self.video_path.is_some()
+            && self.source_error.is_none()
+            && self.video_w > 0.0
+            && self.video_h > 0.0
+    }
+
     /// Toggle in-app playback of the selected range.
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        if self.video_path.is_none() {
+        if !self.can_transport() {
             return;
         }
         let starting = !self.engine.is_playing();
@@ -501,7 +514,7 @@ impl CropPreview {
 
     /// Force a fresh decode at the current playhead (the Pull Frame action).
     pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
-        if self.video_path.is_none() {
+        if !self.can_transport() {
             return;
         }
         self.engine.refresh();
@@ -528,6 +541,16 @@ impl CropPreview {
                                 let update = this.engine.tick();
                                 let mut changed =
                                     previous != update.state || was_playing != update.playing;
+                                if let crate::preview::PreviewState::Error(message) = &update.state
+                                {
+                                    if this.frame_image.is_none()
+                                        && this.source_error.is_none()
+                                        && update.position.abs() < 0.001
+                                    {
+                                        this.source_error = Some(message.clone());
+                                        changed = true;
+                                    }
+                                }
                                 if (this.current_time - update.position).abs() > f32::EPSILON {
                                     this.current_time = update.position;
                                     changed = true;
@@ -591,6 +614,9 @@ impl CropPreview {
     }
 
     pub(crate) fn play_external_preview(&self) {
+        if self.source_error.is_some() {
+            return;
+        }
         let Some(video) = &self.video_path else {
             return;
         };
@@ -629,7 +655,7 @@ impl CropPreview {
 
     /// Start dragging the playhead. Scrubbing uses fast, cached stills.
     pub(crate) fn begin_scrub(&mut self, x: f32, cx: &mut Context<Self>) {
-        if self.video_path.is_none() {
+        if !self.can_transport() {
             return;
         }
         self.scrubbing = true;
@@ -662,7 +688,7 @@ impl CropPreview {
     /// Jump the playhead and refresh the preview frame (Crop tab only, so
     /// scrubbing shortcuts do not spin up ffmpeg from other tabs).
     pub(crate) fn seek_to(&mut self, time: f32, cx: &mut Context<Self>) {
-        if self.video_path.is_none() {
+        if !self.can_transport() {
             return;
         }
         self.current_time = time.clamp(0.0, self.duration);
@@ -685,9 +711,15 @@ impl CropPreview {
         }
     }
 
-    pub(crate) fn begin_drag(&mut self, mode: DragMode, x: f32, y: f32) {
+    pub(crate) fn begin_drag(&mut self, mode: DragMode, x: f32, y: f32, cx: &mut Context<Self>) {
         self.drag_mode = mode;
         self.drag_last = Some((x, y));
+        if !matches!(mode, DragMode::TrimIn | DragMode::TrimOut | DragMode::None)
+            && self.engine.is_playing()
+        {
+            self.engine.pause();
+            self.ensure_frame_poller(cx);
+        }
     }
 
     pub(crate) fn apply_drag(&mut self, x: f32, y: f32) {
@@ -706,6 +738,7 @@ impl CropPreview {
                 }
                 _ => {}
             }
+            self.engine.set_range(self.start, self.end);
             self.drag_last = Some((x, y));
             return;
         }
@@ -740,6 +773,7 @@ impl CropPreview {
             DragMode::TrimIn | DragMode::TrimOut | DragMode::None => {}
         }
         self.clamp_crop();
+        self.engine.set_crop(self.crop);
         self.drag_last = Some((x, y));
     }
 

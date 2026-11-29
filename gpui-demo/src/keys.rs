@@ -594,6 +594,7 @@ impl CropPreview {
                     return false;
                 }
                 self.start = self.current_time.min(self.end - 0.25).max(0.0);
+                self.sync_range();
                 true
             }
 
@@ -602,6 +603,7 @@ impl CropPreview {
                     return false;
                 }
                 self.end = self.current_time.max(self.start + 0.25).min(self.duration);
+                self.sync_range();
                 true
             }
 

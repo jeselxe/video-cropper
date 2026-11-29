@@ -186,7 +186,7 @@ pub(crate) fn handle(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 let (mx, my) = (f32::from(event.position.x), f32::from(event.position.y));
-                this.begin_drag(mode, mx, my);
+                this.begin_drag(mode, mx, my, cx);
                 cx.notify();
             }),
         )
@@ -235,7 +235,7 @@ pub(crate) fn trim_handle(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                 let (mx, my) = (f32::from(event.position.x), f32::from(event.position.y));
-                this.begin_drag(mode, mx, my);
+                this.begin_drag(mode, mx, my, cx);
                 cx.notify();
             }),
         )

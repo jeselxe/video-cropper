@@ -24,18 +24,22 @@ impl CropPreview {
         let preview = if let Some(image) = self.frame_image.clone() {
             div().child(img(image).w(px(PREVIEW_W)).h(px(PREVIEW_H)))
         } else {
-            let (title, detail) = match self.engine.state() {
-                crate::preview::PreviewState::Loading => (
-                    "Loading preview…".to_string(),
-                    "Decoding a frame at the current time.".to_string(),
-                ),
-                crate::preview::PreviewState::Error(error) => {
-                    ("Preview unavailable".to_string(), error.clone())
+            let (title, detail) = if let Some(error) = &self.source_error {
+                ("Could not open source".to_string(), error.clone())
+            } else {
+                match self.engine.state() {
+                    crate::preview::PreviewState::Loading => (
+                        "Loading preview…".to_string(),
+                        "Decoding a frame at the current time.".to_string(),
+                    ),
+                    crate::preview::PreviewState::Error(error) => {
+                        ("Preview unavailable".to_string(), error.clone())
+                    }
+                    _ => (
+                        "No frame loaded".to_string(),
+                        "Open a match file, then pull a frame at the current time.".to_string(),
+                    ),
                 }
-                _ => (
-                    "No frame loaded".to_string(),
-                    "Open a match file, then pull a frame at the current time.".to_string(),
-                ),
             };
             div()
                 .w(px(PREVIEW_W))
@@ -108,7 +112,7 @@ impl CropPreview {
                             cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
                                 let (mx, my) =
                                     (f32::from(event.position.x), f32::from(event.position.y));
-                                this.begin_drag(DragMode::Move, mx, my);
+                                this.begin_drag(DragMode::Move, mx, my, cx);
                                 cx.notify();
                             }),
                         ),
@@ -230,11 +234,14 @@ impl CropPreview {
                     .flex()
                     .gap_2()
                     .items_center()
+                    .opacity(if self.can_transport() { 1.0 } else { 0.4 })
                     .child(w::button(cx, "Set In", "set-in", |t, _| {
-                        t.start = t.current_time.min(t.end - 0.25)
+                        t.start = t.current_time.min(t.end - 0.25);
+                        t.sync_range();
                     }))
                     .child(w::button(cx, "Set Out", "set-out", |t, _| {
-                        t.end = t.current_time.max(t.start + 0.25)
+                        t.end = t.current_time.max(t.start + 0.25);
+                        t.sync_range();
                     }))
                     .child(w::button_cx(cx, "Frame", "frame-now", |t, _, cx| {
                         t.refresh_frame(cx);

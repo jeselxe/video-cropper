@@ -444,7 +444,12 @@ impl PreviewEngine {
         self.range_start = start;
         self.range_end = end;
         if changed {
+            self.clear_cache();
             self.invalidate_proxy();
+        }
+        if self.playing && self.position < self.range_start {
+            self.position = self.range_start;
+            self.restart_playback_source();
         }
         if self.playing && self.position >= self.range_end {
             self.position = self.range_end;
@@ -775,8 +780,19 @@ impl PreviewEngine {
                 return;
             }
         } else if self.audio_master {
-            // Audio stopped or failed mid-playback; fall back to silence.
+            // Audio was the master and has now stopped or failed. Pause with
+            // the last frame visible instead of silently drifting apart.
             self.audio_master = false;
+            self.playing = false;
+            self.source.stop_stream();
+            self.audio.stop();
+            self.ahead.clear();
+            self.position = wall;
+            self.state = PreviewState::Error(match status {
+                AudioStatus::Unavailable(message) => message,
+                _ => "Audio playback stopped".into(),
+            });
+            return;
         }
         self.position = wall;
     }
@@ -1860,12 +1876,15 @@ mod tests {
         engine.seek(1.0);
         engine.play();
         let stream_seq = streams(&script)[0].seq;
+        push(&script, frame_result(stream_seq, 1.0, 7));
+        assert_eq!(tag(&engine.tick()), Some(7));
 
         push(&script, error_result(stream_seq, 1.0, "playback failed"));
         let update = engine.tick();
 
         assert!(!update.playing);
         assert_eq!(update.state, PreviewState::Error("playback failed".into()));
+        assert_eq!(engine.current_frame().map(|frame| frame.bgra[0]), Some(7));
         assert!(stop_count(&script) >= 1);
     }
 
@@ -1925,6 +1944,99 @@ mod tests {
         let requests = requests(&script);
         let still = requests.last().unwrap();
         approx(still.time, 1.0);
+    }
+
+    #[test]
+    fn crop_edit_during_playback_pauses_and_next_play_uses_the_new_crop() {
+        let (mut engine, script, _now) = engine();
+        let crop_a = CropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 640.0,
+            h: 360.0,
+        };
+        let crop_b = CropRect {
+            x: 10.0,
+            y: 0.0,
+            w: 320.0,
+            h: 180.0,
+        };
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.set_crop(crop_a);
+        engine.seek(2.0);
+        engine.play();
+        assert_eq!(streams(&script)[0].crop, Some(crop_a));
+
+        engine.set_crop(crop_b);
+
+        assert!(!engine.is_playing());
+        engine.play();
+        assert_eq!(streams(&script).last().unwrap().crop, Some(crop_b));
+    }
+
+    #[test]
+    fn range_edit_before_the_playhead_clamps_and_restarts_at_in() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        engine.set_range(5.0, 10.0);
+
+        assert!(engine.is_playing());
+        let streams = streams(&script);
+        assert_eq!(streams.last().unwrap().start, 5.0);
+        approx(engine.tick().position, 5.0);
+    }
+
+    #[test]
+    fn range_edit_before_the_playhead_pauses_at_out() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(5.0);
+        engine.play();
+
+        engine.set_range(0.0, 4.0);
+
+        assert!(!engine.is_playing());
+        let update = engine.tick();
+        approx(update.position, 4.0);
+        let requests = requests(&script);
+        approx(requests.last().unwrap().time, 3.9);
+    }
+
+    #[test]
+    fn changing_the_range_clears_the_frame_cache() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.set_range(0.0, 5.0);
+        engine.seek(1.0);
+
+        assert_eq!(requests(&script).len(), 3);
+    }
+
+    #[test]
+    fn loading_a_new_source_stops_the_pipeline_and_clears_the_frame() {
+        let (mut engine, script, _now) = engine();
+        engine.load("first.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.play();
+        let stops_before = stop_count(&script);
+
+        engine.load("second.mp4");
+
+        assert!(!engine.is_playing());
+        assert!(stop_count(&script) > stops_before);
+        assert!(engine.current_frame().is_none());
+        assert_eq!(engine.state(), &PreviewState::Loading);
+        assert_eq!(requests(&script).last().unwrap().path, "second.mp4");
     }
 
     // ---- scrubbing cache -----------------------------------------------
@@ -2200,22 +2312,28 @@ mod tests {
     }
 
     #[test]
-    fn audio_failure_mid_playback_falls_back_to_the_wall_clock() {
-        let (mut engine, _script, audio, now) = engine_with_audio(AudioStatus::Playing);
+    fn audio_failure_mid_playback_pauses_and_keeps_the_frame() {
+        let (mut engine, script, audio, now) = engine_with_audio(AudioStatus::Playing);
         engine.load("match.mp4");
         engine.set_range(0.0, 10.0);
         engine.seek(2.0);
         engine.play();
+        let stream_seq = streams(&script)[0].seq;
 
         set_audio_position(&audio, 2.3);
         *now.lock().unwrap() = Duration::from_millis(300);
-        approx(engine.tick().position, 2.3);
+        push(&script, frame_result(stream_seq, 2.3, 7));
+        let update = engine.tick();
+        approx(update.position, 2.3);
+        assert_eq!(tag(&update), Some(7));
 
         set_audio_status(&audio, AudioStatus::Unavailable("decoder failed".into()));
         *now.lock().unwrap() = Duration::from_millis(500);
         let update = engine.tick();
         approx(update.position, 2.5);
-        assert!(update.playing);
+        assert!(!update.playing);
+        assert_eq!(update.state, PreviewState::Error("decoder failed".into()));
+        assert_eq!(engine.current_frame().map(|frame| frame.bgra[0]), Some(7));
         assert_eq!(
             update.audio,
             AudioStatus::Unavailable("decoder failed".into())

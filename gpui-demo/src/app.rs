@@ -20,6 +20,7 @@ pub(crate) struct CropPreview {
     pub(crate) dropped_frames: u32,
     pub(crate) audio_status: crate::preview::AudioStatus,
     pub(crate) proxy_status: crate::preview::ProxyStatus,
+    pub(crate) source_error: Option<String>,
     pub(crate) audio_muted: bool,
     pub(crate) volume: f32,
     pub(crate) frame_image: Option<Arc<gpui::RenderImage>>,
@@ -83,6 +84,7 @@ impl CropPreview {
             dropped_frames: 0,
             audio_status: crate::preview::AudioStatus::Silent,
             proxy_status: crate::preview::ProxyStatus::Unknown,
+            source_error: None,
             audio_muted: false,
             volume: 1.0,
             frame_image: None,
@@ -274,6 +276,11 @@ impl gpui::Render for CropPreview {
                         self.proxy_status
                     {
                         format!("Building preview… {progress}%")
+                    } else if let Some(error) = &self.source_error {
+                        format!("Source error: {error}")
+                    } else if let crate::preview::PreviewState::Error(message) = self.engine.state()
+                    {
+                        format!("Preview error: {message}")
                     } else {
                         crate::keys::hint(self.active_tool).to_string()
                     }),
