@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-15T00:00:00Z",
+  "title": "Design System: Video Cropper",
+  "extensions": {
+    "colorMeta": {
+      "ground": { "role": "neutral", "displayName": "Cutting Room Ground", "canonical": "#0e1013", "tonalRamp": ["#08090a", "#0e1013", "#14171b", "#1b1f24", "#242930", "#2e343c", "#5a616b", "#c9ced6"] },
+      "panel": { "role": "neutral", "displayName": "Graphite Panel", "canonical": "#171a1f", "tonalRamp": ["#0d0f12", "#171a1f", "#20242a", "#292e35", "#333941", "#3e454e", "#6a727d", "#d1d6dd"] },
+      "raised": { "role": "neutral", "displayName": "Raised Control", "canonical": "#20242a", "tonalRamp": ["#111317", "#1a1e23", "#20242a", "#292e35", "#343a42", "#404751", "#6d7580", "#d4d9e0"] },
+      "border": { "role": "neutral", "displayName": "Structural Rule", "canonical": "#2c3138", "tonalRamp": ["#16181c", "#1e2227", "#2c3138", "#363c45", "#414851", "#4d5560", "#78808b", "#d8dde4"] },
+      "text": { "role": "neutral", "displayName": "Signal White", "canonical": "#e6e8eb", "tonalRamp": ["#1a1c1f", "#33363a", "#4d5258", "#6b7077", "#8b929b", "#adb3bb", "#cfd3d8", "#e6e8eb"] },
+      "muted": { "role": "neutral", "displayName": "Muted Instrument", "canonical": "#8b929b", "tonalRamp": ["#141619", "#24272b", "#34383d", "#464b52", "#5b6169", "#727983", "#8b929b", "#c3c8cf"] },
+      "broadcast-cobalt": { "role": "primary", "displayName": "Broadcast Cobalt", "canonical": "#3b82f6", "tonalRamp": ["#0b1b33", "#102a4d", "#163b6b", "#1d4f8c", "#2665ad", "#2f7ad0", "#3b82f6", "#9ec5ff"] },
+      "in-green": { "role": "secondary", "displayName": "In Green", "canonical": "#22c55e", "tonalRamp": ["#071f10", "#0b331a", "#104a26", "#156233", "#1a7a40", "#1f9e50", "#22c55e", "#9be8b6"] },
+      "out-red": { "role": "tertiary", "displayName": "Out Red", "canonical": "#ef4444", "tonalRamp": ["#2a0b0b", "#431111", "#5d1818", "#7a2020", "#9c2929", "#c43434", "#ef4444", "#ffb3b3"] }
+    },
+    "typographyMeta": {
+      "body": { "displayName": "UI Body", "purpose": "Control labels, metadata, hints, and inspector copy." },
+      "label": { "displayName": "Section Label", "purpose": "Inspector group names and dense structural headings." }
+    },
+    "shadows": [],
+    "motion": [],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Compact graphite action used for open, frame, range, and nudge controls.",
+      "html": "<button class=\"ds-btn-secondary\">Set In</button>",
+      "css": ".ds-btn-secondary { background: #20242a; color: #e6e8eb; border: 1px solid #2c3138; border-radius: 4px; padding: 4px 12px; font: 500 12px -apple-system, BlinkMacSystemFont, sans-serif; cursor: pointer; } .ds-btn-secondary:hover { background: #292e35; border-color: #3a414a; } .ds-btn-secondary:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Cobalt commit action reserved for export.",
+      "html": "<button class=\"ds-btn-primary\">Export clip</button>",
+      "css": ".ds-btn-primary { background: #3b82f6; color: #fff; border: 1px solid #3b82f6; border-radius: 4px; padding: 8px 12px; font: 600 12px -apple-system, BlinkMacSystemFont, sans-serif; cursor: pointer; } .ds-btn-primary:hover { background: #2f74e0; border-color: #2f74e0; } .ds-btn-primary:focus-visible { outline: 2px solid #e6e8eb; outline-offset: 2px; }"
+    },
+    {
+      "name": "Inspector Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "Graphite information group in the inspector rail.",
+      "html": "<section class=\"ds-panel\"><div class=\"ds-panel-label\">Range</div><div class=\"ds-panel-row\"><span>In</span><strong>00:02.40</strong></div></section>",
+      "css": ".ds-panel { background: #171a1f; border: 1px solid #2c3138; border-radius: 8px; padding: 12px; color: #e6e8eb; font: 12px -apple-system, BlinkMacSystemFont, sans-serif; } .ds-panel-label { color: #8b929b; font-size: 10px; font-weight: 600; margin-bottom: 8px; } .ds-panel-row { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #23272d; } .ds-panel-row strong { font-weight: 600; }"
+    },
+    {
+      "name": "Workspace Tab",
+      "kind": "custom",
+      "refersTo": "tab-active",
+      "description": "Flush workspace tab in the top bar; a cobalt underline marks the active tool.",
+      "html": "<div class=\"ds-tabs\"><span class=\"ds-tab ds-tab-active\">Crop &amp; Trim</span><span class=\"ds-tab\">Concat</span></div>",
+      "css": ".ds-tabs { display: inline-flex; align-items: stretch; height: 100%; } .ds-tab { display: inline-flex; align-items: center; padding: 0 16px; color: #8b929b; font: 500 13px -apple-system, BlinkMacSystemFont, sans-serif; cursor: pointer; position: relative; } .ds-tab:hover { color: #fff; } .ds-tab-active { color: #e6e8eb; } .ds-tab-active::after { content: \"\"; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #3b82f6; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Broadcast Cutting Room",
+    "overview": "This is an operational surface for sports editors, not a showcase. The screen behaves like a cutting bench: the picture and the timeline are the work, and the controls are compact instruments arranged around them. Density is a feature. Every visible element either helps the editor judge the action, bound the clip, or commit the export. The world is graphite and signal: near-black fields, thin structural borders, and a single cobalt accent that marks what is active or actionable. There is no decorative color, no soft marketing chrome, and no attempt to look like a general-purpose creative suite. The professional feeling comes from precision, proportion, and predictable state changes.",
+    "keyCharacteristics": ["Preview-first composition with a narrow inspector rail.", "Dense, compact controls with short labels.", "Cobalt used only for active tabs, primary actions, playhead, and progress.", "Thin 1px borders and tonal layering instead of shadows.", "Monospace reserved for timecodes, measurements, and logs."],
+    "rules": [
+      { "name": "The Cobalt Rarity Rule", "body": "Cobalt appears only where the editor must read state or act. If it is decorating a panel, it is wrong.", "section": "colors" },
+      { "name": "The Instrument Rule", "body": "Timecodes and pixel values always sit in a stable, readable position; they are never animated or decorative.", "section": "typography" }
+    ],
+    "dos": ["Do keep the preview and timeline visually dominant on the crop screen.", "Do use cobalt only for active state, primary action, playhead, and progress.", "Do show exact timecodes and pixel values as stable, readable text.", "Do preserve the same shell and spacing rhythm across Crop & Trim and Concat.", "Do keep controls compact and labels literal."],
+    "donts": ["Don't add gradients, glass, glow, or decorative shadows.", "Don't use pills for large controls or nested cards for inspector sections.", "Don't use monospace for general UI copy.", "Don't introduce a second accent color for ordinary actions.", "Don't hide the primary export action below optional controls."]
+  }
+}
