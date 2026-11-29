@@ -20,6 +20,11 @@ const MAX_AHEAD: usize = 8;
 /// same moment should not decode it again.
 const CACHE_TIME_STEP: f32 = 0.1;
 const CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+/// Beyond this much difference between the audio clock and the wall clock,
+/// restart the video stream instead of walking through a long backlog.
+const AUDIO_HARD_RESYNC: f32 = 0.25;
+/// How long playback waits for a prebuffer before falling back to silence.
+const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewQuality {
@@ -95,6 +100,55 @@ impl Clock for RealClock {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AudioRequest {
+    pub(crate) path: String,
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AudioStatus {
+    /// No audio is expected. Playback runs on the wall clock.
+    Silent,
+    /// The sink is opening the device or filling its prebuffer.
+    Starting,
+    /// Audio is running; its position is the master clock.
+    Playing,
+    /// Audio could not start or failed. Playback falls back to silence.
+    Unavailable(String),
+}
+
+/// The sound side of preview playback. The engine only needs a position and a
+/// status; opening devices, decoding PCM and ring buffers live in the adapter.
+pub(crate) trait AudioSink {
+    /// Start a new session, replacing any session that is already running.
+    fn start(&mut self, request: AudioRequest);
+    fn stop(&mut self);
+    fn position(&self) -> Option<f32>;
+    fn set_muted(&mut self, muted: bool);
+    fn set_volume(&mut self, volume: f32);
+    fn status(&self) -> AudioStatus;
+}
+
+/// Used by tests that do not care about sound.
+#[cfg(test)]
+pub(crate) struct NullAudioSink;
+
+#[cfg(test)]
+impl AudioSink for NullAudioSink {
+    fn start(&mut self, _request: AudioRequest) {}
+    fn stop(&mut self) {}
+    fn position(&self) -> Option<f32> {
+        None
+    }
+    fn set_muted(&mut self, _muted: bool) {}
+    fn set_volume(&mut self, _volume: f32) {}
+    fn status(&self) -> AudioStatus {
+        AudioStatus::Silent
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct CacheKey {
     path: String,
@@ -119,6 +173,7 @@ pub(crate) struct PreviewUpdate {
     /// Frames seen this tick that were already behind the playhead or behind a
     /// newer frame, plus frames dropped from the ahead buffer.
     pub(crate) dropped_frames: u32,
+    pub(crate) audio: AudioStatus,
 }
 
 /// A decode that never answers must not leave the preview saying "Loading"
@@ -139,7 +194,11 @@ pub(crate) struct PreviewEngine {
     crop: Option<CropRect>,
     playing: bool,
     play_from: f32,
-    play_started_at: Duration,
+    play_started_at: Option<Duration>,
+    play_requested_at: Duration,
+    audio: Box<dyn AudioSink>,
+    audio_master: bool,
+    audio_status: AudioStatus,
     ahead: VecDeque<(f32, Arc<RawFrame>)>,
     last_frame_time: Option<f32>,
     hold_position: bool,
@@ -160,18 +219,16 @@ pub(crate) struct PreviewEngine {
 }
 
 impl PreviewEngine {
-    pub(crate) fn new(clock: Box<dyn Clock>, source: Box<dyn FrameSource>) -> Self {
-        Self::with_budget(clock, source, CACHE_BUDGET_BYTES)
-    }
-
-    fn with_budget(
+    fn with_audio(
         clock: Box<dyn Clock>,
         source: Box<dyn FrameSource>,
+        audio: Box<dyn AudioSink>,
         cache_budget: usize,
     ) -> Self {
         Self {
             clock,
             source,
+            audio,
             path: None,
             position: 0.0,
             range_start: 0.0,
@@ -179,7 +236,10 @@ impl PreviewEngine {
             crop: None,
             playing: false,
             play_from: 0.0,
-            play_started_at: Duration::ZERO,
+            play_started_at: None,
+            play_requested_at: Duration::ZERO,
+            audio_master: false,
+            audio_status: AudioStatus::Silent,
             ahead: VecDeque::new(),
             last_frame_time: None,
             hold_position: false,
@@ -206,13 +266,24 @@ impl PreviewEngine {
         source: Box<dyn FrameSource>,
         cache_budget: usize,
     ) -> Self {
-        Self::with_budget(clock, source, cache_budget)
+        Self::with_audio(clock, source, Box::new(NullAudioSink), cache_budget)
+    }
+
+    pub(crate) fn with_audio_sink(
+        clock: Box<dyn Clock>,
+        source: Box<dyn FrameSource>,
+        audio: Box<dyn AudioSink>,
+    ) -> Self {
+        Self::with_audio(clock, source, audio, CACHE_BUDGET_BYTES)
     }
 
     pub(crate) fn load(&mut self, path: &str) {
         self.playing = false;
         self.clear_cache();
         self.source.stop_stream();
+        self.audio.stop();
+        self.audio_master = false;
+        self.audio_status = self.audio.status();
         self.path = Some(path.to_string());
         self.position = 0.0;
         self.range_start = 0.0;
@@ -254,6 +325,14 @@ impl PreviewEngine {
             self.quality = quality;
             self.clear_cache();
         }
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool) {
+        self.audio.set_muted(muted);
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.audio.set_volume(volume.clamp(0.0, 1.0));
     }
 
     fn request_quality(&self) -> PreviewQuality {
@@ -322,7 +401,8 @@ impl PreviewEngine {
         }
         self.playing = true;
         self.play_from = self.position;
-        self.play_started_at = self.clock.now();
+        self.play_requested_at = self.clock.now();
+        self.start_audio();
         self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
@@ -341,7 +421,7 @@ impl PreviewEngine {
         if !self.playing {
             return;
         }
-        self.advance_position();
+        self.update_position(false);
         if self.position >= self.range_end {
             self.position = self.range_end;
             self.finish_playback();
@@ -349,6 +429,9 @@ impl PreviewEngine {
         }
         self.playing = false;
         self.source.stop_stream();
+        self.audio.stop();
+        self.audio_master = false;
+        self.audio_status = self.audio.status();
         self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
@@ -381,7 +464,10 @@ impl PreviewEngine {
             }
             self.source.stop_stream();
             self.play_from = self.position;
-            self.play_started_at = self.clock.now();
+            self.play_requested_at = self.clock.now();
+            self.ahead.clear();
+            self.last_frame_time = None;
+            self.start_audio();
             self.issue_stream();
             self.pending = false;
             self.requested_at = None;
@@ -427,13 +513,84 @@ impl PreviewEngine {
         self.issue_request();
     }
 
-    fn advance_position(&mut self) {
-        let elapsed = self
-            .clock
-            .now()
-            .saturating_sub(self.play_started_at)
-            .as_secs_f32();
-        self.position = self.play_from + elapsed;
+    fn start_audio(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.audio.start(AudioRequest {
+            path,
+            start: self.position,
+            end: self.range_end,
+        });
+        self.audio_status = self.audio.status();
+        self.audio_master = self.audio_status == AudioStatus::Playing;
+        self.play_started_at = match self.audio_status {
+            AudioStatus::Starting => None,
+            _ => Some(self.play_requested_at),
+        };
+    }
+
+    fn update_position(&mut self, allow_resync: bool) {
+        if !self.playing {
+            return;
+        }
+        let now = self.clock.now();
+        let status = self.audio.status();
+        self.audio_status = status.clone();
+
+        if self.play_started_at.is_none() {
+            match status {
+                AudioStatus::Starting => {
+                    if now.saturating_sub(self.play_requested_at) >= AUDIO_START_TIMEOUT {
+                        self.audio.stop();
+                        self.audio_status = AudioStatus::Unavailable("Audio unavailable".into());
+                        self.audio_master = false;
+                        self.play_started_at = Some(now);
+                        self.play_from = self.position;
+                    }
+                }
+                AudioStatus::Playing => {
+                    self.audio_master = true;
+                    self.play_started_at = Some(now);
+                    self.play_from = self.position;
+                }
+                _ => {
+                    self.audio_master = false;
+                    self.play_started_at = Some(now);
+                    self.play_from = self.position;
+                }
+            }
+            return;
+        }
+
+        let started = self.play_started_at.unwrap_or(now);
+        let wall = self.play_from + now.saturating_sub(started).as_secs_f32();
+        if self.audio_master && status == AudioStatus::Playing {
+            if let Some(audio_position) = self.audio.position() {
+                if (audio_position - wall).abs() > AUDIO_HARD_RESYNC && allow_resync {
+                    self.hard_resync(audio_position);
+                    return;
+                }
+                self.position = audio_position.max(0.0);
+                return;
+            }
+        } else if self.audio_master {
+            // Audio stopped or failed mid-playback; fall back to silence.
+            self.audio_master = false;
+        }
+        self.position = wall;
+    }
+
+    fn hard_resync(&mut self, audio_position: f32) {
+        let now = self.clock.now();
+        self.position = audio_position.max(0.0);
+        self.play_from = self.position;
+        self.play_started_at = Some(now);
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.cache_delivery = None;
+        self.source.stop_stream();
+        self.issue_stream();
     }
 
     fn issue_stream(&mut self) {
@@ -454,6 +611,9 @@ impl PreviewEngine {
     fn finish_playback(&mut self) {
         self.playing = false;
         self.source.stop_stream();
+        self.audio.stop();
+        self.audio_master = false;
+        self.audio_status = self.audio.status();
         self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
@@ -491,7 +651,7 @@ impl PreviewEngine {
     pub(crate) fn tick(&mut self) -> PreviewUpdate {
         let mut dropped = 0;
         if self.playing {
-            self.advance_position();
+            self.update_position(true);
             if self.position >= self.range_end {
                 self.position = self.range_end;
                 self.finish_playback();
@@ -525,6 +685,7 @@ impl PreviewEngine {
             frame: delivered,
             playing: self.playing,
             dropped_frames: dropped,
+            audio: self.audio_status.clone(),
         }
     }
 
@@ -544,6 +705,9 @@ impl PreviewEngine {
                 if self.playing {
                     self.playing = false;
                     self.source.stop_stream();
+                    self.audio.stop();
+                    self.audio_master = false;
+                    self.audio_status = self.audio.status();
                     self.ahead.clear();
                 }
                 self.state = PreviewState::Error(error);
@@ -556,6 +720,9 @@ impl PreviewEngine {
                 if self.playing {
                     self.playing = false;
                     self.source.stop_stream();
+                    self.audio.stop();
+                    self.audio_master = false;
+                    self.audio_status = self.audio.status();
                     self.ahead.clear();
                 }
                 self.state = PreviewState::Error("No preview frame was returned".into());
@@ -658,6 +825,60 @@ mod tests {
         results: VecDeque<FrameResult>,
     }
 
+    struct AudioScript {
+        starts: Vec<AudioRequest>,
+        stops: usize,
+        muted: Vec<bool>,
+        volumes: Vec<f32>,
+        status: AudioStatus,
+        position: Option<f32>,
+    }
+
+    impl Default for AudioScript {
+        fn default() -> Self {
+            Self {
+                starts: Vec::new(),
+                stops: 0,
+                muted: Vec::new(),
+                volumes: Vec::new(),
+                status: AudioStatus::Silent,
+                position: None,
+            }
+        }
+    }
+
+    struct ScriptedAudio {
+        shared: Arc<Mutex<AudioScript>>,
+    }
+
+    impl AudioSink for ScriptedAudio {
+        fn start(&mut self, request: AudioRequest) {
+            let mut audio = self.shared.lock().unwrap();
+            audio.position = Some(request.start);
+            audio.starts.push(request);
+        }
+
+        fn stop(&mut self) {
+            self.shared.lock().unwrap().stops += 1;
+        }
+
+        fn position(&self) -> Option<f32> {
+            self.shared.lock().unwrap().position
+        }
+
+        fn set_muted(&mut self, muted: bool) {
+            self.shared.lock().unwrap().muted.push(muted);
+        }
+
+        fn set_volume(&mut self, volume: f32) {
+            self.shared.lock().unwrap().volumes.push(volume);
+        }
+
+        fn status(&self) -> AudioStatus {
+            self.shared.lock().unwrap().status.clone()
+        }
+    }
+
     struct ScriptedSource {
         shared: Arc<Mutex<ScriptedState>>,
     }
@@ -690,21 +911,24 @@ mod tests {
         }
     }
 
-    fn engine() -> (
+    type EngineParts = (
         PreviewEngine,
         Arc<Mutex<ScriptedState>>,
         Arc<Mutex<Duration>>,
-    ) {
+    );
+
+    type AudioEngineParts = (
+        PreviewEngine,
+        Arc<Mutex<ScriptedState>>,
+        Arc<Mutex<AudioScript>>,
+        Arc<Mutex<Duration>>,
+    );
+
+    fn engine() -> EngineParts {
         engine_with_budget(CACHE_BUDGET_BYTES)
     }
 
-    fn engine_with_budget(
-        cache_budget: usize,
-    ) -> (
-        PreviewEngine,
-        Arc<Mutex<ScriptedState>>,
-        Arc<Mutex<Duration>>,
-    ) {
+    fn engine_with_budget(cache_budget: usize) -> EngineParts {
         let script = Arc::new(Mutex::new(ScriptedState::default()));
         let now = Arc::new(Mutex::new(Duration::ZERO));
         let engine = PreviewEngine::with_cache_budget(
@@ -715,6 +939,33 @@ mod tests {
             cache_budget,
         );
         (engine, script, now)
+    }
+
+    fn engine_with_audio(status: AudioStatus) -> AudioEngineParts {
+        let script = Arc::new(Mutex::new(ScriptedState::default()));
+        let audio = Arc::new(Mutex::new(AudioScript {
+            status,
+            ..AudioScript::default()
+        }));
+        let now = Arc::new(Mutex::new(Duration::ZERO));
+        let engine = PreviewEngine::with_audio_sink(
+            Box::new(ManualClock { now: now.clone() }),
+            Box::new(ScriptedSource {
+                shared: script.clone(),
+            }),
+            Box::new(ScriptedAudio {
+                shared: audio.clone(),
+            }),
+        );
+        (engine, script, audio, now)
+    }
+
+    fn set_audio_position(audio: &Arc<Mutex<AudioScript>>, position: f32) {
+        audio.lock().unwrap().position = Some(position);
+    }
+
+    fn set_audio_status(audio: &Arc<Mutex<AudioScript>>, status: AudioStatus) {
+        audio.lock().unwrap().status = status;
     }
 
     fn requests(script: &Arc<Mutex<ScriptedState>>) -> Vec<FrameRequest> {
@@ -1322,6 +1573,157 @@ mod tests {
         assert_eq!(
             requests(&script).last().unwrap().quality,
             PreviewQuality::Full
+        );
+    }
+
+    // ---- audio ---------------------------------------------------------
+
+    #[test]
+    fn audio_position_drives_the_playhead_and_selects_its_frame() {
+        let (mut engine, script, audio, now) = engine_with_audio(AudioStatus::Playing);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+        let stream_seq = streams(&script)[0].seq;
+        assert_eq!(audio.lock().unwrap().starts.last().unwrap().start, 2.0);
+
+        set_audio_position(&audio, 3.02);
+        *now.lock().unwrap() = Duration::from_secs(1);
+        push(&script, frame_result(stream_seq, 2.9, 1));
+        push(&script, frame_result(stream_seq, 3.0, 2));
+        push(&script, frame_result(stream_seq, 3.02, 3));
+        let update = engine.tick();
+
+        approx(update.position, 3.02);
+        assert_eq!(tag(&update), Some(3));
+        assert_eq!(streams(&script).len(), 1);
+        assert_eq!(update.audio, AudioStatus::Playing);
+    }
+
+    #[test]
+    fn large_audio_drift_hard_resyncs_the_video_stream() {
+        let (mut engine, script, audio, now) = engine_with_audio(AudioStatus::Playing);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        set_audio_position(&audio, 5.0);
+        *now.lock().unwrap() = Duration::from_secs(1);
+        let stops_before = stop_count(&script);
+        let update = engine.tick();
+
+        approx(update.position, 5.0);
+        assert_eq!(streams(&script).len(), 2);
+        assert_eq!(streams(&script)[1].start, 5.0);
+        assert!(stop_count(&script) > stops_before);
+        assert!(update.playing);
+    }
+
+    #[test]
+    fn pause_stops_audio_and_resume_starts_at_the_paused_position() {
+        let (mut engine, script, audio, now) = engine_with_audio(AudioStatus::Playing);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        set_audio_position(&audio, 2.6);
+        *now.lock().unwrap() = Duration::from_millis(100);
+        approx(engine.tick().position, 2.6);
+
+        let stops_before = audio.lock().unwrap().stops;
+        engine.pause();
+        assert!(!engine.is_playing());
+        assert_eq!(audio.lock().unwrap().stops, stops_before + 1);
+
+        engine.play();
+        assert_eq!(audio.lock().unwrap().starts.last().unwrap().start, 2.6);
+        assert_eq!(streams(&script).last().unwrap().start, 2.6);
+    }
+
+    #[test]
+    fn mute_and_volume_reach_the_sink_without_stopping_the_clock() {
+        let (mut engine, _script, audio, now) = engine_with_audio(AudioStatus::Playing);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+        let stops_before = audio.lock().unwrap().stops;
+
+        engine.set_muted(true);
+        engine.set_volume(0.3);
+        set_audio_position(&audio, 2.2);
+        *now.lock().unwrap() = Duration::from_millis(200);
+        let update = engine.tick();
+
+        approx(update.position, 2.2);
+        assert!(update.playing);
+        assert_eq!(audio.lock().unwrap().muted.last(), Some(&true));
+        assert_eq!(audio.lock().unwrap().volumes.last(), Some(&0.3));
+        assert_eq!(audio.lock().unwrap().stops, stops_before);
+    }
+
+    #[test]
+    fn unavailable_audio_falls_back_to_the_wall_clock() {
+        let status = AudioStatus::Unavailable("No audio device".into());
+        let (mut engine, _script, audio, now) = engine_with_audio(status.clone());
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        *now.lock().unwrap() = Duration::from_secs(1);
+        let update = engine.tick();
+
+        approx(update.position, 3.0);
+        assert!(update.playing);
+        assert_eq!(update.audio, status);
+        assert_eq!(audio.lock().unwrap().starts.len(), 1);
+    }
+
+    #[test]
+    fn starting_audio_holds_the_picture_until_prebuffered() {
+        let (mut engine, _script, audio, now) = engine_with_audio(AudioStatus::Starting);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        *now.lock().unwrap() = Duration::from_millis(500);
+        approx(engine.tick().position, 2.0);
+
+        set_audio_status(&audio, AudioStatus::Playing);
+        set_audio_position(&audio, 2.0);
+        *now.lock().unwrap() = Duration::from_secs(1);
+        approx(engine.tick().position, 2.0);
+
+        set_audio_position(&audio, 2.5);
+        *now.lock().unwrap() = Duration::from_millis(1500);
+        approx(engine.tick().position, 2.5);
+    }
+
+    #[test]
+    fn audio_failure_mid_playback_falls_back_to_the_wall_clock() {
+        let (mut engine, _script, audio, now) = engine_with_audio(AudioStatus::Playing);
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        set_audio_position(&audio, 2.3);
+        *now.lock().unwrap() = Duration::from_millis(300);
+        approx(engine.tick().position, 2.3);
+
+        set_audio_status(&audio, AudioStatus::Unavailable("decoder failed".into()));
+        *now.lock().unwrap() = Duration::from_millis(500);
+        let update = engine.tick();
+        approx(update.position, 2.5);
+        assert!(update.playing);
+        assert_eq!(
+            update.audio,
+            AudioStatus::Unavailable("decoder failed".into())
         );
     }
 }

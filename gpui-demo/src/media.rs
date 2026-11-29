@@ -422,6 +422,16 @@ impl CropPreview {
         self.ensure_frame_poller(cx);
     }
 
+    pub(crate) fn toggle_mute(&mut self) {
+        self.audio_muted = !self.audio_muted;
+        self.engine.set_muted(self.audio_muted);
+    }
+
+    pub(crate) fn adjust_volume(&mut self, delta: f32) {
+        self.volume = (self.volume + delta).clamp(0.0, 1.0);
+        self.engine.set_volume(self.volume);
+    }
+
     /// Toggle in-app playback of the selected range.
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if self.video_path.is_none() {
@@ -475,6 +485,10 @@ impl CropPreview {
                                 if update.dropped_frames > 0 {
                                     this.dropped_frames =
                                         this.dropped_frames.saturating_add(update.dropped_frames);
+                                    changed = true;
+                                }
+                                if this.audio_status != update.audio {
+                                    this.audio_status = update.audio.clone();
                                     changed = true;
                                 }
                                 if let Some(raw) = update.frame {

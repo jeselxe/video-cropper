@@ -1,4 +1,5 @@
 mod app;
+mod audio;
 mod bg;
 mod concat;
 mod cover;

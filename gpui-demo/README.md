@@ -25,7 +25,7 @@ Requirements:
 
 | Tab | What it does |
 | --- | --- |
-| **Crop & Trim** | Open a video, scrub the timeline, drag the crop box, set In/Out, play the selected range in the app (with `ffplay` as a fallback), then export a cropped clip with `libx264`. |
+| **Crop & Trim** | Open a video, scrub the timeline, drag the crop box, set In/Out, play the selected range in the app with sound (`ffplay` remains a fallback), then export a cropped clip with `libx264`. |
 | **Concat** | Add clips, reorder them, preview the sequence as a clip strip, then stream-copy concatenate (`-c copy`). |
 | **Cover** | Pick teams, scores, matchday, date, competition and a background, then render a 1280×720 cover through the Python renderer. |
 
