@@ -249,7 +249,7 @@ impl gpui::Render for CropPreview {
                             .child(widgets::tab(cx, "Cover", Tool::Cover, self.active_tool)),
                     ),
             )
-            .child(div().flex_1().p_3().child(body))
+            .child(div().flex_1().p_3().flex().child(body))
             .child(
                 div()
                     .h(px(3.0))

@@ -323,91 +323,98 @@ impl CropPreview {
                     )),
             );
 
-        let inspector =
-            div()
-                .w(px(300.0))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    w::panel()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(w::section_label("Source"))
-                        .child(w::stat_row("File", file_name))
-                        .child(w::stat_row(
-                            "Size",
-                            format!("{} × {}", self.video_w as u32, self.video_h as u32),
-                        ))
-                        .child(w::stat_row("Duration", format_time(self.duration)))
-                        .child(w::stat_row("Playback", self.engine.state().label()))
-                        .child(w::stat_row("Preview", self.proxy_status.label()))
-                        .child(w::stat_row("Audio", self.audio_status.label()))
-                        .child(div().mt_2().child(w::button_cx(
-                            cx,
-                            "Open video…",
-                            "select-video",
-                            |t, _, cx| t.pick_video(cx),
-                        ))),
-                )
-                .child(
-                    w::panel()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(w::section_label("Range"))
-                        .child(w::stat_row("In", format_time(self.start)))
-                        .child(w::stat_row("Out", format_time(self.end)))
-                        .child(w::stat_row("Now", format_time(self.current_time)))
-                        .child(
-                            div().mt_2().text_xs().text_color(rgb(MUTED)).child(
+        let inspector = div()
+            .id("crop-inspector")
+            .w(px(300.0))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pr_1()
+                    .child(
+                        w::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(w::section_label("Source"))
+                            .child(w::stat_row("File", file_name))
+                            .child(w::stat_row(
+                                "Size",
+                                format!("{} × {}", self.video_w as u32, self.video_h as u32),
+                            ))
+                            .child(w::stat_row("Duration", format_time(self.duration)))
+                            .child(w::stat_row("Playback", self.engine.state().label()))
+                            .child(w::stat_row("Preview", self.proxy_status.label()))
+                            .child(w::stat_row("Audio", self.audio_status.label()))
+                            .child(div().mt_2().child(w::button_cx(
+                                cx,
+                                "Open video…",
+                                "select-video",
+                                |t, _, cx| t.pick_video(cx),
+                            ))),
+                    )
+                    .child(
+                        w::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(w::section_label("Range"))
+                            .child(w::stat_row("In", format_time(self.start)))
+                            .child(w::stat_row("Out", format_time(self.end)))
+                            .child(w::stat_row("Now", format_time(self.current_time)))
+                            .child(div().mt_2().text_xs().text_color(rgb(MUTED)).child(
                                 "Click the timeline to move the playhead, then set In or Out.",
+                            )),
+                    )
+                    .child(
+                        w::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(w::section_label("Crop"))
+                            .child(w::stat_row("X", format!("{} px", self.crop.x as u32)))
+                            .child(w::stat_row("Y", format!("{} px", self.crop.y as u32)))
+                            .child(w::stat_row("Width", format!("{} px", self.crop.w as u32)))
+                            .child(w::stat_row("Height", format!("{} px", self.crop.h as u32))),
+                    )
+                    .child(
+                        w::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(w::section_label("Export"))
+                            .child(w::stat_row("Status", self.export_status.clone()))
+                            .child(w::progress_bar(self.export.clone()))
+                            .child(
+                                div()
+                                    .id("export")
+                                    .h(px(36.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(0xffffff))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x2f74e0)))
+                                    .child("Export clip")
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.pick_export_path(cx);
+                                    })),
                             ),
-                        ),
-                )
-                .child(
-                    w::panel()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(w::section_label("Crop"))
-                        .child(w::stat_row("X", format!("{} px", self.crop.x as u32)))
-                        .child(w::stat_row("Y", format!("{} px", self.crop.y as u32)))
-                        .child(w::stat_row("Width", format!("{} px", self.crop.w as u32)))
-                        .child(w::stat_row("Height", format!("{} px", self.crop.h as u32))),
-                )
-                .child(
-                    w::panel()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(w::section_label("Export"))
-                        .child(w::stat_row("Status", self.export_status.clone()))
-                        .child(w::progress_bar(self.export.clone()))
-                        .child(
-                            div()
-                                .id("export")
-                                .h(px(36.0))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(rgb(ACCENT))
-                                .text_color(rgb(0xffffff))
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x2f74e0)))
-                                .child("Export clip")
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.pick_export_path(cx);
-                                })),
-                        ),
-                );
+                    ),
+            );
 
         div()
             .flex()
             .gap_3()
+            .size_full()
             .child(
                 div()
                     .flex_1()
