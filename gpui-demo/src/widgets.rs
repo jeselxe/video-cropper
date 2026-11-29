@@ -244,7 +244,12 @@ pub(crate) fn trim_handle(
 pub(crate) fn progress_bar(export: Arc<Mutex<ExportState>>) -> impl gpui::IntoElement {
     let (progress, status) = {
         let e = export.lock().unwrap();
-        (e.progress, e.status.clone())
+        let status = if e.status.trim().is_empty() {
+            "Idle".to_string()
+        } else {
+            e.status.clone()
+        };
+        (e.progress, status)
     };
     div()
         .flex()
@@ -257,7 +262,7 @@ pub(crate) fn progress_bar(export: Arc<Mutex<ExportState>>) -> impl gpui::IntoEl
                 .bg(rgb(0x2c3036))
                 .rounded_sm()
                 .overflow_hidden()
-                .child(div().h(px(6.0)).w(px(276.0 * progress)).bg(rgb(ACCENT))),
+                .child(div().h(px(6.0)).w(gpui::relative(progress)).bg(rgb(ACCENT))),
         )
         .child(div().text_xs().text_color(rgb(MUTED)).child(status))
 }

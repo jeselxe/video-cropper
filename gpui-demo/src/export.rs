@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use gpui::Context;
 
@@ -8,6 +8,57 @@ use crate::app::CropPreview;
 use crate::bg;
 use crate::model::*;
 use crate::utils::parse_time_to_seconds;
+
+/// Drain ffmpeg's `-progress pipe:2` stream, updating `state` and publishing a
+/// snapshot on every report line. Shared by the clip export and the concat
+/// export so both drive the same progress bar.
+pub(crate) fn stream_progress(
+    child: &mut Child,
+    state: &mut ExportState,
+    report: &mut dyn FnMut(ExportState),
+) {
+    let Some(stderr) = child.stderr.take() else {
+        return;
+    };
+    let reader = BufReader::new(stderr);
+    let mut out_time: Option<String> = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "out_time" => out_time = Some(value.to_string()),
+                "progress" => {
+                    let current = out_time
+                        .as_deref()
+                        .and_then(parse_time_to_seconds)
+                        .unwrap_or(0.0);
+                    state.current_time = current as f32;
+                    state.progress = if state.duration > 0.0 {
+                        (current / state.duration as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    push_log(&mut state.logs, format!("progress {value}"));
+                    report(state.clone());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        push_log(&mut state.logs, line);
+        report(state.clone());
+    }
+}
+
+fn push_log(logs: &mut Vec<String>, line: String) {
+    logs.push(line);
+    if logs.len() > 30 {
+        logs.remove(0);
+    }
+}
 
 /// Run ffmpeg with a crop filter, publishing progress snapshots as it goes.
 /// Always runs on a worker thread — never call this from the UI thread.
@@ -67,48 +118,7 @@ fn run_ffmpeg(
         }
     };
 
-    let stderr = match child.stderr.take() {
-        Some(stderr) => stderr,
-        None => {
-            state.error = Some("ffmpeg stderr unavailable".into());
-            state.status = "Error".into();
-            state.done = true;
-            report(state);
-            return;
-        }
-    };
-
-    let reader = BufReader::new(stderr);
-    let mut out_time: Option<String> = None;
-    for line in reader.lines().map_while(Result::ok) {
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            match key {
-                "out_time" => out_time = Some(value.to_string()),
-                "progress" => {
-                    let current = out_time
-                        .as_deref()
-                        .and_then(parse_time_to_seconds)
-                        .unwrap_or(0.0);
-                    state.progress = if duration > 0.0 {
-                        (current / duration as f64).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.0
-                    };
-                    state.current_time = current as f32;
-                    push_log(&mut state.logs, format!("progress {value}"));
-                    report(state.clone());
-                }
-                _ => {}
-            }
-            continue;
-        }
-        push_log(&mut state.logs, line);
-        report(state.clone());
-    }
+    stream_progress(&mut child, &mut state, report);
 
     match child.wait() {
         Ok(s) if s.success() => {
@@ -128,13 +138,6 @@ fn run_ffmpeg(
         }
     }
     report(state);
-}
-
-fn push_log(logs: &mut Vec<String>, line: String) {
-    logs.push(line);
-    if logs.len() > 30 {
-        logs.remove(0);
-    }
 }
 
 impl CropPreview {

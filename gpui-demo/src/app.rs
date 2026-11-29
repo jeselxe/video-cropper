@@ -31,6 +31,7 @@ pub(crate) struct CropPreview {
     pub(crate) concat_selected: usize,
     pub(crate) concat_status: String,
     pub(crate) concat_exporting: bool,
+    pub(crate) concat_export: Arc<Mutex<ExportState>>,
     pub(crate) cover_teams: Vec<CoverTeam>,
     pub(crate) cover_backgrounds: Vec<String>,
     pub(crate) cover_home: usize,
@@ -86,6 +87,7 @@ impl CropPreview {
             concat_selected: 0,
             concat_status: "No clips".into(),
             concat_exporting: false,
+            concat_export: Arc::new(Mutex::new(ExportState::default())),
             cover_teams,
             cover_backgrounds,
             cover_home: 0,
@@ -137,7 +139,11 @@ impl gpui::Render for CropPreview {
             .and_then(|s| s.to_str())
             .unwrap_or("No source")
             .to_string();
-        let export_progress = { self.export.lock().unwrap().progress };
+        let export_progress = if self.concat_exporting {
+            self.concat_export.lock().unwrap().progress
+        } else {
+            self.export.lock().unwrap().progress
+        };
 
         div()
             .relative()
@@ -227,6 +233,8 @@ impl gpui::Render for CropPreview {
                     .child(file_name)
                     .child(if self.processing {
                         format!("Exporting… {:.0}%", export_progress * 100.0)
+                    } else if self.concat_exporting {
+                        format!("Concatenating… {:.0}%", export_progress * 100.0)
                     } else {
                         match self.active_tool {
                             Tool::Crop => {

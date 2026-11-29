@@ -1,18 +1,32 @@
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context};
 use rfd::FileDialog;
 
 use crate::app::CropPreview;
 use crate::bg;
+use crate::export;
 use crate::model::*;
 use crate::utils::{format_time, probe_duration};
 use crate::widgets;
 
-/// Run the stream-copy concat on the calling (worker) thread.
-fn concat_clips(list_path: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
-    let output = Command::new("ffmpeg")
+/// Run the stream-copy concat on the calling (worker) thread, publishing
+/// progress snapshots as ffmpeg works through the sequence.
+fn concat_clips(
+    list_path: &std::path::Path,
+    out: &std::path::Path,
+    total: f32,
+    report: &mut dyn FnMut(ExportState),
+) {
+    let mut state = ExportState {
+        duration: total,
+        status: "Concatenating…".into(),
+        ..Default::default()
+    };
+    report(state.clone());
+
+    let mut child = match Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-f",
@@ -24,27 +38,57 @@ fn concat_clips(list_path: &std::path::Path, out: &std::path::Path) -> Result<()
             "-c",
             "copy",
             "-y",
+            "-progress",
+            "pipe:2",
+            "-nostats",
             out.to_str().unwrap_or("concat.mp4"),
         ])
-        .output();
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(list_path);
+            state.error = Some(format!("ffmpeg not found: {e}"));
+            state.status = "Error".into();
+            state.done = true;
+            report(state);
+            return;
+        }
+    };
+
+    export::stream_progress(&mut child, &mut state, report);
     let _ = std::fs::remove_file(list_path);
-    match output {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let tail = stderr
-                .lines()
+
+    match child.wait() {
+        Ok(s) if s.success() => {
+            state.progress = 1.0;
+            state.status = "Done".into();
+            state.done = true;
+        }
+        Ok(s) => {
+            let tail = state
+                .logs
+                .iter()
                 .rev()
                 .take(3)
+                .cloned()
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .collect::<Vec<_>>()
                 .join(" | ");
-            Err(format!("ffmpeg exited {:?}: {tail}", o.status.code()))
+            state.status = "Error".into();
+            state.error = Some(format!("ffmpeg exited {:?}: {tail}", s.code()));
+            state.done = true;
         }
-        Err(e) => Err(format!("ffmpeg not found: {e}")),
+        Err(e) => {
+            state.status = "Error".into();
+            state.error = Some(e.to_string());
+            state.done = true;
+        }
     }
+    report(state);
 }
 
 impl CropPreview {
@@ -143,19 +187,36 @@ impl CropPreview {
         self.concat_status = "Concatenating…".into();
 
         // Never block the UI thread on ffmpeg: hand the work to a worker thread
-        // and apply its result from the foreground executor so the window keeps
-        // repainting.
+        // and apply its progress snapshots from the foreground executor so the
+        // window keeps repainting.
+        let total: f32 = self.concat_durations.iter().sum();
+        {
+            let mut state = self.concat_export.lock().unwrap();
+            *state = ExportState {
+                duration: total,
+                status: "Concatenating…".into(),
+                ..Default::default()
+            };
+        }
+
         let out_arg = out.clone();
         let out_label = out.display().to_string();
-        bg::run(
+        bg::run_streaming(
             cx,
-            move || concat_clips(&list_path, &out_arg),
-            move |this, res, _cx| {
-                this.concat_exporting = false;
-                this.concat_status = match res {
-                    Ok(()) => format!("Saved {out_label}"),
-                    Err(e) => format!("Concat failed: {e}"),
+            move |report| concat_clips(&list_path, &out_arg, total, report),
+            move |this, state: ExportState, _cx| {
+                this.concat_exporting = !state.done;
+                this.concat_status = match &state.error {
+                    Some(err) => format!("Concat failed: {err}"),
+                    None if state.done => format!("Saved {out_label}"),
+                    None if state.duration > 0.0 => {
+                        format!("Concatenating… {:.0}%", state.progress * 100.0)
+                    }
+                    None => format!("Concatenating… {:.1}s", state.current_time),
                 };
+                if let Ok(mut shared) = this.concat_export.lock() {
+                    *shared = state;
+                }
             },
         );
     }
@@ -382,6 +443,14 @@ impl CropPreview {
                                     .text_color(rgb(MUTED))
                                     .child("Concat uses stream copy. Keep clips from the same camera and recording mode for clean results."),
                             ),
+                    )
+                    .child(
+                        widgets::panel()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(widgets::section_label("Progress"))
+                            .child(widgets::progress_bar(self.concat_export.clone())),
                     ),
             )
             .into_any_element()
