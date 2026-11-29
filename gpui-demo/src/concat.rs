@@ -421,6 +421,7 @@ impl CropPreview {
             .child(
                 div()
                     .w(px(300.0))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()

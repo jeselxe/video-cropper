@@ -489,6 +489,7 @@ impl CropPreview {
 
         let inspector = div()
             .w(px(360.0))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_2()

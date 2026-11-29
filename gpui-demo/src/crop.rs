@@ -329,6 +329,7 @@ impl CropPreview {
             .h_full()
             .flex_shrink_0()
             .overflow_y_scroll()
+            .scrollbar_width(px(8.0))
             .child(
                 div()
                     .w_full()
