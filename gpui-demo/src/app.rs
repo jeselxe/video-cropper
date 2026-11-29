@@ -17,6 +17,7 @@ pub(crate) struct CropPreview {
     pub(crate) end: f32,
     pub(crate) duration: f32,
     pub(crate) current_time: f32,
+    pub(crate) dropped_frames: u32,
     pub(crate) frame_image: Option<Arc<gpui::RenderImage>>,
     pub(crate) engine: crate::preview::PreviewEngine,
     pub(crate) frame_polling: bool,
@@ -73,6 +74,7 @@ impl CropPreview {
             end: 10.0,
             duration: 10.0,
             current_time: 0.0,
+            dropped_frames: 0,
             frame_image: None,
             engine: crate::preview::PreviewEngine::new(
                 Box::new(crate::preview::RealClock::new()),

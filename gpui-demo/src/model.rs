@@ -27,7 +27,7 @@ pub(crate) enum DragMode {
     TrimOut,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CropRect {
     pub(crate) x: f32,
     pub(crate) y: f32,

@@ -1,5 +1,20 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::model::CropRect;
+
+/// Preview playback runs at a fixed rate; the wall clock decides which frame
+/// is due, not how fast the decoder happens to produce frames.
+pub(crate) const STREAM_FPS: f32 = 30.0;
+
+/// How far ahead of the playhead a frame may sit before it is considered early
+/// rather than due.
+const STREAM_EPSILON: f32 = 0.5 / STREAM_FPS;
+
+/// Bound on frames held ahead of the playhead. Beyond this the oldest frames
+/// are dropped so a slow decoder cannot grow memory without limit.
+const MAX_AHEAD: usize = 8;
 
 /// A decoded preview frame in BGRA byte order, ready for the UI to upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +31,16 @@ pub(crate) struct FrameRequest {
     pub(crate) time: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StreamRequest {
+    pub(crate) seq: u64,
+    pub(crate) path: String,
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+    pub(crate) crop: Option<CropRect>,
+    pub(crate) fps: f32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct FrameResult {
     pub(crate) seq: u64,
@@ -26,7 +51,12 @@ pub(crate) struct FrameResult {
 
 /// The decode side of the preview. Requests are cheap; results are polled.
 pub(crate) trait FrameSource {
-    fn request(&mut self, request: FrameRequest);
+    /// Decode one full frame at a time (paused preview, scrubbing, Pull Frame).
+    fn request_still(&mut self, request: FrameRequest);
+    /// Start a playback session that produces frames continuously.
+    fn start_stream(&mut self, request: StreamRequest);
+    /// Stop the playback session if one is running.
+    fn stop_stream(&mut self);
     fn poll(&mut self) -> Option<FrameResult>;
 }
 
@@ -65,21 +95,35 @@ pub(crate) struct PreviewUpdate {
     pub(crate) state: PreviewState,
     pub(crate) position: f32,
     pub(crate) frame: Option<Arc<RawFrame>>,
+    pub(crate) playing: bool,
+    /// Frames seen this tick that were already behind the playhead or behind a
+    /// newer frame, plus frames dropped from the ahead buffer.
+    pub(crate) dropped_frames: u32,
 }
 
 /// A decode that never answers must not leave the preview saying "Loading"
 /// forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// UI-agnostic still-preview state machine.
+/// UI-agnostic preview state machine.
 ///
-/// The engine owns which frame should be on screen; the UI only converts the
-/// frames it returns and asks it to seek or refresh.
+/// The engine owns which frame should be on screen and whether playback is
+/// running; the UI only converts the frames it returns and sends commands.
 pub(crate) struct PreviewEngine {
     clock: Box<dyn Clock>,
     source: Box<dyn FrameSource>,
     path: Option<String>,
     position: f32,
+    range_start: f32,
+    range_end: f32,
+    crop: Option<CropRect>,
+    playing: bool,
+    play_from: f32,
+    play_started_at: Duration,
+    ahead: VecDeque<(f32, Arc<RawFrame>)>,
+    last_frame_time: Option<f32>,
+    hold_position: bool,
+    cropped_frame: bool,
     seq: u64,
     applied_seq: u64,
     pending: bool,
@@ -95,6 +139,16 @@ impl PreviewEngine {
             source,
             path: None,
             position: 0.0,
+            range_start: 0.0,
+            range_end: 0.0,
+            crop: None,
+            playing: false,
+            play_from: 0.0,
+            play_started_at: Duration::ZERO,
+            ahead: VecDeque::new(),
+            last_frame_time: None,
+            hold_position: false,
+            cropped_frame: false,
             seq: 0,
             applied_seq: 0,
             pending: false,
@@ -105,10 +159,84 @@ impl PreviewEngine {
     }
 
     pub(crate) fn load(&mut self, path: &str) {
+        self.playing = false;
+        self.source.stop_stream();
         self.path = Some(path.to_string());
         self.position = 0.0;
+        self.range_start = 0.0;
+        self.range_end = 0.0;
+        self.crop = None;
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.hold_position = false;
+        self.cropped_frame = false;
         self.frame = None;
         self.issue_request();
+    }
+
+    pub(crate) fn set_range(&mut self, start: f32, end: f32) {
+        self.range_start = start.max(0.0);
+        self.range_end = end.max(self.range_start);
+        if self.playing && self.position >= self.range_end {
+            self.position = self.range_end;
+            self.finish_playback();
+        }
+    }
+
+    pub(crate) fn set_crop(&mut self, crop: CropRect) {
+        if self.playing {
+            self.pause();
+        }
+        self.crop = Some(crop);
+    }
+
+    pub(crate) fn play(&mut self) {
+        if self.playing || self.path.is_none() || self.range_end <= self.range_start {
+            return;
+        }
+        if self.position < self.range_start || self.position >= self.range_end {
+            self.position = self.range_start;
+        }
+        self.playing = true;
+        self.play_from = self.position;
+        self.play_started_at = self.clock.now();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.hold_position = false;
+        self.pending = false;
+        self.requested_at = None;
+        self.issue_stream();
+        self.state = if self.frame.is_some() {
+            PreviewState::Ready
+        } else {
+            PreviewState::Loading
+        };
+    }
+
+    pub(crate) fn pause(&mut self) {
+        if !self.playing {
+            return;
+        }
+        self.advance_position();
+        if self.position >= self.range_end {
+            self.position = self.range_end;
+            self.finish_playback();
+            return;
+        }
+        self.playing = false;
+        self.source.stop_stream();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.hold_position = false;
+        self.issue_request();
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        if self.playing {
+            self.pause();
+        } else {
+            self.play();
+        }
     }
 
     pub(crate) fn seek(&mut self, time: f32) {
@@ -116,18 +244,89 @@ impl PreviewEngine {
             return;
         }
         self.position = time.max(0.0);
-        self.issue_request();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.hold_position = false;
+        if self.playing {
+            if self.position >= self.range_end {
+                self.position = self.range_end;
+                self.finish_playback();
+                return;
+            }
+            self.source.stop_stream();
+            self.play_from = self.position;
+            self.play_started_at = self.clock.now();
+            self.issue_stream();
+            self.pending = false;
+            self.requested_at = None;
+            self.state = if self.frame.is_some() {
+                PreviewState::Ready
+            } else {
+                PreviewState::Loading
+            };
+        } else {
+            self.source.stop_stream();
+            self.issue_request();
+        }
     }
 
     /// Force a new decode for the current position (the Pull Frame action).
+    /// While playing this pauses first, because a still is the full frame.
     pub(crate) fn refresh(&mut self) {
         if self.path.is_none() {
             return;
         }
+        if self.playing {
+            self.pause();
+            return;
+        }
+        self.hold_position = false;
         self.issue_request();
     }
 
+    fn advance_position(&mut self) {
+        let elapsed = self
+            .clock
+            .now()
+            .saturating_sub(self.play_started_at)
+            .as_secs_f32();
+        self.position = self.play_from + elapsed;
+    }
+
+    fn issue_stream(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.seq += 1;
+        self.source.start_stream(StreamRequest {
+            seq: self.seq,
+            path,
+            start: self.position,
+            end: self.range_end,
+            crop: self.crop,
+            fps: STREAM_FPS,
+        });
+    }
+
+    fn finish_playback(&mut self) {
+        self.playing = false;
+        self.source.stop_stream();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        // The last frame of a file is often slightly before its duration, so
+        // a still requested exactly at Out can come back empty. Keep the
+        // playhead on Out but decode a frame just before it.
+        self.hold_position = true;
+        let still_time = (self.range_end - 0.1).max(self.range_start);
+        self.issue_request_at(still_time);
+    }
+
     fn issue_request(&mut self) {
+        let time = self.position;
+        self.issue_request_at(time);
+    }
+
+    fn issue_request_at(&mut self, time: f32) {
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -135,17 +334,25 @@ impl PreviewEngine {
         self.pending = true;
         self.requested_at = Some(self.clock.now());
         self.state = PreviewState::Loading;
-        self.source.request(FrameRequest {
+        self.source.request_still(FrameRequest {
             seq: self.seq,
             path,
-            time: self.position,
+            time,
         });
     }
 
     pub(crate) fn tick(&mut self) -> PreviewUpdate {
-        let mut delivered = None;
-        while let Some(result) = self.source.poll() {
-            if let Some(frame) = self.accept(result) {
+        let mut dropped = 0;
+        if self.playing {
+            self.advance_position();
+            if self.position >= self.range_end {
+                self.position = self.range_end;
+                self.finish_playback();
+            }
+        }
+        let mut delivered = self.drain_results(&mut dropped);
+        if self.playing {
+            if let Some(frame) = self.take_ready_frame(&mut dropped) {
                 delivered = Some(frame);
             }
         }
@@ -166,60 +373,135 @@ impl PreviewEngine {
             state: self.state.clone(),
             position: self.position,
             frame: delivered,
+            playing: self.playing,
+            dropped_frames: dropped,
         }
     }
 
-    fn accept(&mut self, result: FrameResult) -> Option<Arc<RawFrame>> {
-        // Only the newest request owns the screen. Older results are already
-        // stale, and a duplicate of the applied result is ignored as well.
-        if result.seq != self.seq || result.seq <= self.applied_seq {
-            return None;
-        }
-        self.applied_seq = result.seq;
-        self.pending = false;
-        self.requested_at = None;
-        self.position = result.time.max(0.0);
-        match (result.frame, result.error) {
-            (Some(frame), _) => {
-                let frame = Arc::new(frame);
+    fn drain_results(&mut self, dropped: &mut u32) -> Option<Arc<RawFrame>> {
+        let mut delivered = None;
+        while let Some(result) = self.source.poll() {
+            if result.seq != self.seq {
+                continue;
+            }
+            if !self.playing && result.seq <= self.applied_seq {
+                continue;
+            }
+            if let Some(error) = result.error {
+                self.pending = false;
+                self.requested_at = None;
+                self.applied_seq = result.seq;
+                if self.playing {
+                    self.playing = false;
+                    self.source.stop_stream();
+                    self.ahead.clear();
+                }
+                self.state = PreviewState::Error(error);
+                continue;
+            }
+            let Some(frame) = result.frame else {
+                self.pending = false;
+                self.requested_at = None;
+                self.applied_seq = result.seq;
+                if self.playing {
+                    self.playing = false;
+                    self.source.stop_stream();
+                    self.ahead.clear();
+                }
+                self.state = PreviewState::Error("No preview frame was returned".into());
+                continue;
+            };
+            let frame = Arc::new(frame);
+            if self.playing {
+                self.ahead.push_back((result.time, frame));
+                while self.ahead.len() > MAX_AHEAD {
+                    self.ahead.pop_front();
+                    *dropped += 1;
+                }
+            } else {
+                self.pending = false;
+                self.requested_at = None;
+                self.applied_seq = result.seq;
+                if !self.hold_position {
+                    self.position = result.time.max(0.0);
+                }
+                self.hold_position = false;
+                self.cropped_frame = false;
+                self.last_frame_time = Some(result.time);
                 self.frame = Some(frame.clone());
                 self.state = PreviewState::Ready;
-                Some(frame)
-            }
-            (None, Some(error)) => {
-                self.state = PreviewState::Error(error);
-                None
-            }
-            (None, None) => {
-                self.state = PreviewState::Error("No preview frame was returned".into());
-                None
+                delivered = Some(frame);
             }
         }
+        delivered
+    }
+
+    fn take_ready_frame(&mut self, dropped: &mut u32) -> Option<Arc<RawFrame>> {
+        let mut best: Option<(f32, Arc<RawFrame>)> = None;
+        let mut later = VecDeque::new();
+        while let Some((time, frame)) = self.ahead.pop_front() {
+            if time <= self.position + STREAM_EPSILON {
+                match &best {
+                    None => best = Some((time, frame)),
+                    Some((best_time, _)) if time > *best_time => {
+                        *dropped += 1;
+                        best = Some((time, frame));
+                    }
+                    Some(_) => *dropped += 1,
+                }
+            } else {
+                later.push_back((time, frame));
+            }
+        }
+        self.ahead = later;
+        let (time, frame) = best?;
+        if let Some(last) = self.last_frame_time {
+            if time <= last + STREAM_EPSILON {
+                *dropped += 1;
+                return None;
+            }
+        }
+        self.last_frame_time = Some(time);
+        self.cropped_frame = true;
+        self.frame = Some(frame.clone());
+        self.state = PreviewState::Ready;
+        Some(frame)
     }
 
     pub(crate) fn state(&self) -> &PreviewState {
         &self.state
     }
 
+    pub(crate) fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// True while the displayed frame is a playback frame with the crop
+    /// already baked in. The crop overlay only makes sense on a full frame.
+    pub(crate) fn is_frame_cropped(&self) -> bool {
+        self.cropped_frame
+    }
+
+    pub(crate) fn wants_updates(&self) -> bool {
+        self.playing || self.pending
+    }
+
     #[cfg(test)]
     pub(crate) fn current_frame(&self) -> Option<&RawFrame> {
         self.frame.as_deref()
-    }
-
-    pub(crate) fn is_pending(&self) -> bool {
-        self.pending
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     #[derive(Default)]
     struct ScriptedState {
         requests: Vec<FrameRequest>,
+        streams: Vec<StreamRequest>,
+        stops: usize,
         results: VecDeque<FrameResult>,
     }
 
@@ -228,8 +510,16 @@ mod tests {
     }
 
     impl FrameSource for ScriptedSource {
-        fn request(&mut self, request: FrameRequest) {
+        fn request_still(&mut self, request: FrameRequest) {
             self.shared.lock().unwrap().requests.push(request);
+        }
+
+        fn start_stream(&mut self, request: StreamRequest) {
+            self.shared.lock().unwrap().streams.push(request);
+        }
+
+        fn stop_stream(&mut self) {
+            self.shared.lock().unwrap().stops += 1;
         }
 
         fn poll(&mut self) -> Option<FrameResult> {
@@ -267,6 +557,14 @@ mod tests {
         script.lock().unwrap().requests.clone()
     }
 
+    fn streams(script: &Arc<Mutex<ScriptedState>>) -> Vec<StreamRequest> {
+        script.lock().unwrap().streams.clone()
+    }
+
+    fn stop_count(script: &Arc<Mutex<ScriptedState>>) -> usize {
+        script.lock().unwrap().stops
+    }
+
     fn push(script: &Arc<Mutex<ScriptedState>>, result: FrameResult) {
         script.lock().unwrap().results.push_back(result);
     }
@@ -297,6 +595,10 @@ mod tests {
         update.frame.as_ref().map(|frame| frame.bgra[0])
     }
 
+    fn approx(left: f32, right: f32) {
+        assert!((left - right).abs() < 1e-4, "expected {right}, got {left}");
+    }
+
     #[test]
     fn empty_engine_reports_empty_state() {
         let (mut engine, _script, _now) = engine();
@@ -305,6 +607,7 @@ mod tests {
 
         assert_eq!(update.state, PreviewState::Empty);
         assert_eq!(update.position, 0.0);
+        assert!(!update.playing);
         assert!(update.frame.is_none());
     }
 
@@ -434,30 +737,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_request_times_out() {
-        let (mut engine, script, now) = engine();
-        engine.load("match.mp4");
-
-        *now.lock().unwrap() = REQUEST_TIMEOUT + Duration::from_millis(1);
-        let update = engine.tick();
-
-        assert_eq!(
-            update.state,
-            PreviewState::Error("Preview request timed out".into())
-        );
-        assert!(!engine.is_pending());
-
-        // A late answer for the abandoned request must not replace the error.
-        push(&script, frame_result(1, 0.0, 3));
-        let update = engine.tick();
-        assert_eq!(
-            update.state,
-            PreviewState::Error("Preview request timed out".into())
-        );
-        assert!(update.frame.is_none());
-    }
-
-    #[test]
     fn loading_a_new_source_resets_the_frame_and_ignores_stale_results() {
         let (mut engine, script, _now) = engine();
         engine.load("first.mp4");
@@ -480,5 +759,260 @@ mod tests {
         let update = engine.tick();
         assert_eq!(update.state, PreviewState::Ready);
         assert_eq!(tag(&update), Some(6));
+    }
+
+    #[test]
+    fn a_stalled_request_times_out() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+
+        *now.lock().unwrap() = REQUEST_TIMEOUT + Duration::from_millis(1);
+        let update = engine.tick();
+
+        assert_eq!(
+            update.state,
+            PreviewState::Error("Preview request timed out".into())
+        );
+        assert!(!engine.wants_updates());
+
+        // A late answer for the abandoned request must not replace the error.
+        push(&script, frame_result(1, 0.0, 3));
+        let update = engine.tick();
+        assert_eq!(
+            update.state,
+            PreviewState::Error("Preview request timed out".into())
+        );
+        assert!(update.frame.is_none());
+    }
+
+    // ---- playback ------------------------------------------------------
+
+    #[test]
+    fn play_requests_the_selected_range_and_crop() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(1.0, 3.0);
+        engine.set_crop(CropRect {
+            x: 10.0,
+            y: 20.0,
+            w: 640.0,
+            h: 360.0,
+        });
+        engine.seek(1.0);
+
+        engine.play();
+
+        let streams = streams(&script);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].path, "match.mp4");
+        assert_eq!(streams[0].start, 1.0);
+        assert_eq!(streams[0].end, 3.0);
+        assert_eq!(
+            streams[0].crop,
+            Some(CropRect {
+                x: 10.0,
+                y: 20.0,
+                w: 640.0,
+                h: 360.0,
+            })
+        );
+        assert!(engine.is_playing());
+        assert!(engine.wants_updates());
+    }
+
+    #[test]
+    fn play_advances_with_the_clock_and_stops_at_out() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(1.0, 3.0);
+        engine.seek(1.0);
+        engine.play();
+
+        *now.lock().unwrap() = Duration::from_millis(1500);
+        let update = engine.tick();
+        assert!(update.playing);
+        approx(update.position, 2.5);
+
+        *now.lock().unwrap() = Duration::from_secs(3);
+        let update = engine.tick();
+        assert!(!update.playing);
+        approx(update.position, 3.0);
+        assert!(stop_count(&script) >= 1);
+        let pause_request = requests(&script).last().unwrap().clone();
+        approx(pause_request.time, 2.9);
+
+        // The still is decoded just before Out, but the playhead stays on Out.
+        push(
+            &script,
+            frame_result(pause_request.seq, pause_request.time, 4),
+        );
+        let update = engine.tick();
+        approx(update.position, 3.0);
+        assert_eq!(tag(&update), Some(4));
+    }
+
+    #[test]
+    fn pause_holds_the_position_and_resume_continues() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(2.0);
+        engine.play();
+
+        *now.lock().unwrap() = Duration::from_secs(1);
+        assert!(engine.tick().playing);
+        engine.pause();
+        assert!(!engine.is_playing());
+
+        *now.lock().unwrap() = Duration::from_secs(5);
+        let paused = engine.tick();
+        approx(paused.position, 3.0);
+        assert!(!paused.playing);
+
+        engine.play();
+        *now.lock().unwrap() = Duration::from_millis(5500);
+        let resumed = engine.tick();
+        approx(resumed.position, 3.5);
+        assert!(resumed.playing);
+
+        let starts: Vec<f32> = streams(&script).iter().map(|s| s.start).collect();
+        assert_eq!(starts, vec![2.0, 3.0]);
+    }
+
+    #[test]
+    fn newest_ready_frame_wins_and_older_frames_are_dropped() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(1.0);
+        engine.play();
+        let stream_seq = streams(&script)[0].seq;
+
+        push(&script, frame_result(stream_seq, 0.90, 1));
+        push(&script, frame_result(stream_seq, 0.95, 2));
+        push(&script, frame_result(stream_seq, 1.00, 3));
+        let update = engine.tick();
+
+        assert_eq!(tag(&update), Some(3));
+        assert_eq!(update.dropped_frames, 2);
+        assert!(update.playing);
+    }
+
+    #[test]
+    fn a_frame_behind_the_last_displayed_frame_is_dropped() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(1.0);
+        engine.play();
+        let stream_seq = streams(&script)[0].seq;
+
+        push(&script, frame_result(stream_seq, 1.0, 3));
+        assert_eq!(tag(&engine.tick()), Some(3));
+
+        push(&script, frame_result(stream_seq, 0.95, 4));
+        let update = engine.tick();
+
+        assert!(update.frame.is_none());
+        assert_eq!(update.dropped_frames, 1);
+        assert_eq!(engine.current_frame().map(|frame| frame.bgra[0]), Some(3));
+    }
+
+    #[test]
+    fn an_underrun_keeps_the_last_frame_and_keeps_the_clock_moving() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(1.0);
+        engine.play();
+        let stream_seq = streams(&script)[0].seq;
+        push(&script, frame_result(stream_seq, 1.0, 3));
+        assert_eq!(tag(&engine.tick()), Some(3));
+
+        *now.lock().unwrap() = Duration::from_millis(500);
+        let update = engine.tick();
+
+        assert!(update.frame.is_none());
+        approx(update.position, 1.5);
+        assert!(update.playing);
+        assert_eq!(engine.current_frame().map(|frame| frame.bgra[0]), Some(3));
+    }
+
+    #[test]
+    fn seek_while_playing_restarts_the_stream() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(1.0);
+        engine.play();
+
+        *now.lock().unwrap() = Duration::from_secs(1);
+        engine.tick();
+        let stops_before = stop_count(&script);
+
+        engine.seek(5.0);
+
+        let streams = streams(&script);
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[1].start, 5.0);
+        assert!(stop_count(&script) > stops_before);
+        assert!(engine.is_playing());
+
+        *now.lock().unwrap() = Duration::from_millis(1500);
+        approx(engine.tick().position, 5.5);
+    }
+
+    #[test]
+    fn seek_while_paused_requests_a_still_without_playing() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+
+        engine.seek(2.0);
+        engine.seek(4.0);
+
+        assert!(!engine.is_playing());
+        assert!(streams(&script).is_empty());
+        assert_eq!(requests(&script).last().unwrap().time, 4.0);
+    }
+
+    #[test]
+    fn a_stream_error_pauses_and_reports_the_error() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(0.0, 10.0);
+        engine.seek(1.0);
+        engine.play();
+        let stream_seq = streams(&script)[0].seq;
+
+        push(&script, error_result(stream_seq, 1.0, "playback failed"));
+        let update = engine.tick();
+
+        assert!(!update.playing);
+        assert_eq!(update.state, PreviewState::Error("playback failed".into()));
+        assert!(stop_count(&script) >= 1);
+    }
+
+    #[test]
+    fn playing_from_the_out_point_restarts_at_in() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(1.0, 3.0);
+        engine.seek(3.0);
+
+        engine.play();
+
+        assert_eq!(streams(&script)[0].start, 1.0);
+    }
+
+    #[test]
+    fn play_before_a_range_is_known_does_nothing() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+
+        engine.play();
+
+        assert!(!engine.is_playing());
+        assert!(streams(&script).is_empty());
     }
 }

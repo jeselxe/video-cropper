@@ -1,7 +1,9 @@
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{Context, RenderImage};
@@ -9,7 +11,12 @@ use gpui::{Context, RenderImage};
 use crate::app::CropPreview;
 use crate::bg;
 use crate::model::*;
-use crate::preview::{FrameRequest, FrameResult, FrameSource, RawFrame};
+use crate::preview::{FrameRequest, FrameResult, FrameSource, RawFrame, StreamRequest, STREAM_FPS};
+
+const STREAM_WIDTH: u32 = 640;
+const STREAM_HEIGHT: u32 = 360;
+const STREAM_FRAME_BYTES: usize = (STREAM_WIDTH * STREAM_HEIGHT * 4) as usize;
+const STREAM_QUEUE: usize = 4;
 
 pub(crate) struct ProbeMeta {
     pub(crate) w: f32,
@@ -17,21 +24,30 @@ pub(crate) struct ProbeMeta {
     pub(crate) duration: f32,
 }
 
-/// Production frame source: one worker thread runs `ffmpeg` for the newest
-/// request and hands back raw BGRA pixels. Requests that queue up while a
-/// decode is busy are coalesced to the newest playhead position.
+struct StreamControl {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+/// Production frame source. One worker decodes still frames for seeking and
+/// Pull Frame; a separate short-lived thread streams playback frames. Stream
+/// frames go through a bounded queue so a slow UI drops frames instead of
+/// growing memory.
 pub(crate) struct FfmpegFrameSource {
-    tx: Sender<FrameRequest>,
+    still_tx: Sender<FrameRequest>,
+    result_tx: SyncSender<FrameResult>,
     rx: Receiver<FrameResult>,
+    stream: Option<StreamControl>,
 }
 
 impl FfmpegFrameSource {
     pub(crate) fn new() -> Self {
-        let (tx, job_rx) = mpsc::channel::<FrameRequest>();
-        let (result_tx, rx) = mpsc::channel::<FrameResult>();
+        let (still_tx, still_rx) = mpsc::channel::<FrameRequest>();
+        let (result_tx, rx) = mpsc::sync_channel::<FrameResult>(STREAM_QUEUE);
+        let worker_tx = result_tx.clone();
         std::thread::spawn(move || {
-            while let Ok(mut job) = job_rx.recv() {
-                while let Ok(newer) = job_rx.try_recv() {
+            while let Ok(mut job) = still_rx.recv() {
+                while let Ok(newer) = still_rx.try_recv() {
                     job = newer;
                 }
                 let result = match extract_frame_at(&job.path, job.time) {
@@ -48,23 +64,195 @@ impl FfmpegFrameSource {
                         error: Some(error),
                     },
                 };
-                if result_tx.send(result).is_err() {
+                if worker_tx.send(result).is_err() {
                     break;
                 }
             }
         });
-        Self { tx, rx }
+        Self {
+            still_tx,
+            result_tx,
+            rx,
+            stream: None,
+        }
     }
 }
 
 impl FrameSource for FfmpegFrameSource {
-    fn request(&mut self, request: FrameRequest) {
-        let _ = self.tx.send(request);
+    fn request_still(&mut self, request: FrameRequest) {
+        let _ = self.still_tx.send(request);
+    }
+
+    fn start_stream(&mut self, request: StreamRequest) {
+        self.stop_stream();
+        let stop = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(None));
+        let thread_stop = stop.clone();
+        let thread_child = child.clone();
+        let result_tx = self.result_tx.clone();
+        std::thread::spawn(move || run_stream(request, result_tx, thread_stop, thread_child));
+        self.stream = Some(StreamControl { stop, child });
+    }
+
+    fn stop_stream(&mut self) {
+        if let Some(control) = self.stream.take() {
+            control.stop.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = control.child.lock() {
+                if let Some(child) = slot.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
     }
 
     fn poll(&mut self) -> Option<FrameResult> {
         self.rx.try_recv().ok()
     }
+}
+
+impl Drop for FfmpegFrameSource {
+    fn drop(&mut self) {
+        self.stop_stream();
+    }
+}
+
+fn run_stream(
+    request: StreamRequest,
+    result_tx: SyncSender<FrameResult>,
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+) {
+    let filter = stream_filter(request.crop);
+    let mut command = Command::new("ffmpeg");
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format!("{:.3}", request.start),
+            "-i",
+            &request.path,
+            "-t",
+            &format!("{:.3}", (request.end - request.start).max(0.0)),
+            "-vf",
+            &filter,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-an",
+            "-sn",
+            "-dn",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = result_tx.send(FrameResult {
+                seq: request.seq,
+                time: request.start,
+                frame: None,
+                error: Some(format!("Could not start playback decoder: {error}")),
+            });
+            return;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = result_tx.send(FrameResult {
+            seq: request.seq,
+            time: request.start,
+            frame: None,
+            error: Some("Playback decoder returned no output".into()),
+        });
+        return;
+    };
+    if let Ok(mut slot) = child_slot.lock() {
+        *slot = Some(child);
+    }
+
+    let mut reader = BufReader::new(stdout);
+    let mut index = 0u64;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut bytes = vec![0u8; STREAM_FRAME_BYTES];
+        match reader.read_exact(&mut bytes) {
+            Ok(()) => {
+                let time = request.start + index as f32 / request.fps.max(1.0);
+                index += 1;
+                let frame = RawFrame {
+                    width: STREAM_WIDTH,
+                    height: STREAM_HEIGHT,
+                    bgra: bytes,
+                };
+                let result = FrameResult {
+                    seq: request.seq,
+                    time,
+                    frame: Some(frame),
+                    error: None,
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => {
+                let _ = result_tx.send(FrameResult {
+                    seq: request.seq,
+                    time: request.start,
+                    frame: None,
+                    error: Some(format!("Playback decode failed: {error}")),
+                });
+                break;
+            }
+        }
+    }
+
+    let stopped = stop.load(Ordering::SeqCst);
+    let child = child_slot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut child) = child {
+        if stopped {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        if !stopped {
+            if let Ok(status) = status {
+                if !status.success() {
+                    let _ = result_tx.send(FrameResult {
+                        seq: request.seq,
+                        time: request.start,
+                        frame: None,
+                        error: Some("Playback decoder stopped unexpectedly".into()),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn stream_filter(crop: Option<CropRect>) -> String {
+    let mut filters = vec![format!("fps={STREAM_FPS}")];
+    if let Some(crop) = crop {
+        let x = (crop.x.max(0.0) as u32) & !1;
+        let y = (crop.y.max(0.0) as u32) & !1;
+        let w = ((crop.w.max(2.0) as u32) & !1).max(2);
+        let h = ((crop.h.max(2.0) as u32) & !1).max(2);
+        filters.push(format!("crop={w}:{h}:{x}:{y}"));
+    }
+    filters.push(format!(
+        "scale={STREAM_WIDTH}:{STREAM_HEIGHT}:force_original_aspect_ratio=decrease"
+    ));
+    filters.push(format!(
+        "pad={STREAM_WIDTH}:{STREAM_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black"
+    ));
+    filters.join(",")
 }
 
 /// Convert raw BGRA pixels into the image type gpui uploads to its atlas.
@@ -177,6 +365,7 @@ impl CropPreview {
         self.video_w = 0.0;
         self.video_h = 0.0;
         self.current_time = 0.0;
+        self.dropped_frames = 0;
         self.replace_frame_image(None, cx);
         self.engine.load(&display);
         self.ensure_frame_poller(cx);
@@ -204,6 +393,7 @@ impl CropPreview {
                         w: meta.w,
                         h: meta.h,
                     };
+                    this.engine.set_range(this.start, this.end);
                     this.export_status = "Idle".into();
                 }
                 None => {
@@ -221,6 +411,23 @@ impl CropPreview {
         }
         self.current_time = time;
         self.engine.seek(time);
+        self.ensure_frame_poller(cx);
+    }
+
+    /// Toggle in-app playback of the selected range.
+    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.is_none() {
+            return;
+        }
+        let starting = !self.engine.is_playing();
+        if starting {
+            self.engine.set_range(self.start, self.end);
+            if self.video_w > 0.0 && self.video_h > 0.0 {
+                self.engine.set_crop(self.crop);
+            }
+            self.dropped_frames = 0;
+        }
+        self.engine.toggle();
         self.ensure_frame_poller(cx);
     }
 
@@ -249,10 +456,17 @@ impl CropPreview {
                         .update(|cx| {
                             view.update(cx, |this, cx| {
                                 let previous = this.engine.state().clone();
+                                let was_playing = this.engine.is_playing();
                                 let update = this.engine.tick();
-                                let mut changed = previous != update.state;
+                                let mut changed =
+                                    previous != update.state || was_playing != update.playing;
                                 if (this.current_time - update.position).abs() > f32::EPSILON {
                                     this.current_time = update.position;
+                                    changed = true;
+                                }
+                                if update.dropped_frames > 0 {
+                                    this.dropped_frames =
+                                        this.dropped_frames.saturating_add(update.dropped_frames);
                                     changed = true;
                                 }
                                 if let Some(raw) = update.frame {
@@ -264,7 +478,7 @@ impl CropPreview {
                                 if changed {
                                     cx.notify();
                                 }
-                                if !this.engine.is_pending() {
+                                if !this.engine.wants_updates() {
                                     this.frame_polling = false;
                                     stop = true;
                                 }

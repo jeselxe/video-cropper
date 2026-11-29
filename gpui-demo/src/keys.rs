@@ -15,7 +15,7 @@ pub(crate) enum Command {
     Dismiss,
     AddFiles,
     Export,
-    PlayPreview,
+    TogglePlayback,
     PullFrame,
     SetIn,
     SetOut,
@@ -86,7 +86,7 @@ const BINDINGS: &[Bind] = &[
         key: "space",
         primary: false,
         shift: false,
-        command: Command::PlayPreview,
+        command: Command::TogglePlayback,
     },
     Bind {
         key: "f",
@@ -281,8 +281,8 @@ const GLOBAL_SHEET: &[SheetEntry] = &[
 
 const CROP_SHEET: &[SheetEntry] = &[
     SheetEntry {
-        command: Command::PlayPreview,
-        label: "Play external preview",
+        command: Command::TogglePlayback,
+        label: "Play or pause in-app",
     },
     SheetEntry {
         command: Command::PullFrame,
@@ -515,13 +515,12 @@ impl CropPreview {
                 }
             },
 
-            Command::PlayPreview => {
-                if self.video_path.is_some() {
-                    self.play_external_preview();
-                    true
-                } else {
-                    false
+            Command::TogglePlayback => {
+                if self.active_tool != Tool::Crop || self.video_path.is_none() {
+                    return false;
                 }
+                self.toggle_playback(cx);
+                true
             }
 
             Command::PullFrame => {
@@ -714,7 +713,7 @@ mod tests {
     fn plain_keys_map_to_commands() {
         assert_eq!(resolve(&keystroke("left")), Some(Command::SeekBack));
         assert_eq!(resolve(&keystroke("right")), Some(Command::SeekForward));
-        assert_eq!(resolve(&keystroke("space")), Some(Command::PlayPreview));
+        assert_eq!(resolve(&keystroke("space")), Some(Command::TogglePlayback));
         assert_eq!(resolve(&keystroke("f")), Some(Command::PullFrame));
         assert_eq!(resolve(&keystroke("i")), Some(Command::SetIn));
         assert_eq!(resolve(&keystroke("o")), Some(Command::SetOut));

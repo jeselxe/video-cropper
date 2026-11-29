@@ -54,6 +54,89 @@ impl CropPreview {
         let end_px = self.end / self.duration * PREVIEW_W;
         let now_px = self.current_time / self.duration * PREVIEW_W;
 
+        let playing = self.engine.is_playing();
+        let show_crop = !playing && !self.engine.is_frame_cropped();
+        let mut frame = div()
+            .relative()
+            .w(px(PREVIEW_W))
+            .h(px(PREVIEW_H))
+            .bg(rgb(0x000000))
+            .overflow_hidden()
+            .child(preview);
+
+        if show_crop {
+            frame = frame
+                .child(w::shadow(
+                    crop_x, crop_y, crop_w, crop_h, 0.0, 0.0, PREVIEW_W, crop_y,
+                ))
+                .child(w::shadow(
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    0.0,
+                    crop_y + crop_h,
+                    PREVIEW_W,
+                    PREVIEW_H - crop_y - crop_h,
+                ))
+                .child(w::shadow(
+                    crop_x, crop_y, crop_w, crop_h, 0.0, crop_y, crop_x, crop_h,
+                ))
+                .child(w::shadow(
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    crop_x + crop_w,
+                    crop_y,
+                    PREVIEW_W - crop_x - crop_w,
+                    crop_h,
+                ))
+                .child(
+                    div()
+                        .id("crop")
+                        .absolute()
+                        .top(px(crop_y))
+                        .left(px(crop_x))
+                        .w(px(crop_w))
+                        .h(px(crop_h))
+                        .border_1()
+                        .border_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                let (mx, my) =
+                                    (f32::from(event.position.x), f32::from(event.position.y));
+                                this.begin_drag(DragMode::Move, mx, my);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(w::handle(cx, "nw", crop_x, crop_y, DragMode::ResizeNW))
+                .child(w::handle(
+                    cx,
+                    "ne",
+                    crop_x + crop_w,
+                    crop_y,
+                    DragMode::ResizeNE,
+                ))
+                .child(w::handle(
+                    cx,
+                    "sw",
+                    crop_x,
+                    crop_y + crop_h,
+                    DragMode::ResizeSW,
+                ))
+                .child(w::handle(
+                    cx,
+                    "se",
+                    crop_x + crop_w,
+                    crop_y + crop_h,
+                    DragMode::ResizeSE,
+                ));
+        }
+
         let stage = div()
             .flex_shrink_0()
             .h(px(412.0))
@@ -65,84 +148,7 @@ impl CropPreview {
             .border_color(rgb(BORDER))
             .rounded_md()
             .p_4()
-            .child(
-                div()
-                    .relative()
-                    .w(px(PREVIEW_W))
-                    .h(px(PREVIEW_H))
-                    .bg(rgb(0x000000))
-                    .overflow_hidden()
-                    .child(preview)
-                    .child(w::shadow(
-                        crop_x, crop_y, crop_w, crop_h, 0.0, 0.0, PREVIEW_W, crop_y,
-                    ))
-                    .child(w::shadow(
-                        crop_x,
-                        crop_y,
-                        crop_w,
-                        crop_h,
-                        0.0,
-                        crop_y + crop_h,
-                        PREVIEW_W,
-                        PREVIEW_H - crop_y - crop_h,
-                    ))
-                    .child(w::shadow(
-                        crop_x, crop_y, crop_w, crop_h, 0.0, crop_y, crop_x, crop_h,
-                    ))
-                    .child(w::shadow(
-                        crop_x,
-                        crop_y,
-                        crop_w,
-                        crop_h,
-                        crop_x + crop_w,
-                        crop_y,
-                        PREVIEW_W - crop_x - crop_w,
-                        crop_h,
-                    ))
-                    .child(
-                        div()
-                            .id("crop")
-                            .absolute()
-                            .top(px(crop_y))
-                            .left(px(crop_x))
-                            .w(px(crop_w))
-                            .h(px(crop_h))
-                            .border_1()
-                            .border_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                    let (mx, my) =
-                                        (f32::from(event.position.x), f32::from(event.position.y));
-                                    this.begin_drag(DragMode::Move, mx, my);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(w::handle(cx, "nw", crop_x, crop_y, DragMode::ResizeNW))
-                    .child(w::handle(
-                        cx,
-                        "ne",
-                        crop_x + crop_w,
-                        crop_y,
-                        DragMode::ResizeNE,
-                    ))
-                    .child(w::handle(
-                        cx,
-                        "sw",
-                        crop_x,
-                        crop_y + crop_h,
-                        DragMode::ResizeSW,
-                    ))
-                    .child(w::handle(
-                        cx,
-                        "se",
-                        crop_x + crop_w,
-                        crop_y + crop_h,
-                        DragMode::ResizeSE,
-                    )),
-            );
+            .child(frame);
 
         let timeline = w::panel()
             .flex()
@@ -231,16 +237,28 @@ impl CropPreview {
                     .child(w::button_cx(cx, "Frame", "frame-now", |t, _, cx| {
                         t.refresh_frame(cx);
                     }))
-                    .child(w::button(cx, "Play Preview", "play-preview", |t, _| {
+                    .child(w::button_cx(
+                        cx,
+                        "Play / Pause",
+                        "toggle-playback",
+                        |t, _, cx| {
+                            t.toggle_playback(cx);
+                        },
+                    ))
+                    .child(w::button(cx, "ffplay", "play-preview", |t, _| {
                         t.play_external_preview();
                     }))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("playhead {}", format_time(self.current_time))),
-                    ),
+                    .child(div().ml_auto().text_xs().text_color(rgb(MUTED)).child(
+                        if self.dropped_frames > 0 {
+                            format!(
+                                "playhead {} · {} dropped",
+                                format_time(self.current_time),
+                                self.dropped_frames
+                            )
+                        } else {
+                            format!("playhead {}", format_time(self.current_time))
+                        },
+                    )),
             );
 
         let inspector =
