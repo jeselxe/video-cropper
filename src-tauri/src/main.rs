@@ -58,6 +58,8 @@ fn main() {
             ffmpeg::concat_videos,
             ffmpeg::probe_video_metadata,
             ffmpeg::extract_preview_frame,
+            ffmpeg::get_video_codec,
+            ffmpeg::generate_video_proxy,
             get_file_size,
             read_file_chunk,
             greet
