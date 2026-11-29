@@ -1,4 +1,4 @@
-use gpui::{Context, Keystroke};
+use gpui::{div, prelude::*, px, rgb, AnyElement, Context, Keystroke};
 use rfd::FileDialog;
 
 use crate::app::CropPreview;
@@ -33,6 +33,7 @@ pub(crate) enum Command {
     ToggleStrict,
     SwapTeams,
     GenerateCover,
+    ToggleHelp,
 }
 
 struct Bind {
@@ -195,6 +196,12 @@ const BINDINGS: &[Bind] = &[
         shift: false,
         command: Command::GenerateCover,
     },
+    Bind {
+        key: "/",
+        primary: false,
+        shift: true,
+        command: Command::ToggleHelp,
+    },
 ];
 
 /// Map a raw keystroke to a command. `alt` is kept free so that alt-combos
@@ -219,9 +226,223 @@ pub(crate) fn resolve(keystroke: &Keystroke) -> Option<Command> {
 /// a help screen.
 pub(crate) fn hint(tool: Tool) -> &'static str {
     match tool {
-        Tool::Crop => "Space preview · F frame · I / O set in·out · ←/→ seek (⇧ fine) · ⌘E export",
-        Tool::Concat => "⌘O add clips · ←/→ reorder · ↑/↓ select · ⌫ remove · ⌘E export sequence",
-        Tool::Cover => "B background · S swap sides · T strict · G or ⌘E generate cover",
+        Tool::Crop => {
+            "Space preview · F frame · I / O set in·out · ←/→ seek · ⌘E export · ? shortcuts"
+        }
+        Tool::Concat => {
+            "⌘O add clips · ←/→ reorder · ↑/↓ select · ⌫ remove · ⌘E export · ? shortcuts"
+        }
+        Tool::Cover => "B background · S swap sides · T strict · G generate cover · ? shortcuts",
+    }
+}
+
+/// A row in the cheat sheet. Key labels are derived from [`BINDINGS`], so the
+/// sheet can never drift from what actually fires.
+pub(crate) struct SheetEntry {
+    command: Command,
+    label: &'static str,
+}
+
+pub(crate) struct SheetSection {
+    pub(crate) title: &'static str,
+    pub(crate) entries: &'static [SheetEntry],
+}
+
+const GLOBAL_SHEET: &[SheetEntry] = &[
+    SheetEntry {
+        command: Command::ToolCrop,
+        label: "Switch to Crop & Trim",
+    },
+    SheetEntry {
+        command: Command::ToolConcat,
+        label: "Switch to Concat",
+    },
+    SheetEntry {
+        command: Command::ToolCover,
+        label: "Switch to Cover",
+    },
+    SheetEntry {
+        command: Command::AddFiles,
+        label: "Open video (Crop) / add clips (Concat)",
+    },
+    SheetEntry {
+        command: Command::Export,
+        label: "Export clip / sequence / cover",
+    },
+    SheetEntry {
+        command: Command::ToggleHelp,
+        label: "Show or hide this sheet",
+    },
+    SheetEntry {
+        command: Command::Dismiss,
+        label: "Close menu, date picker or field",
+    },
+];
+
+const CROP_SHEET: &[SheetEntry] = &[
+    SheetEntry {
+        command: Command::PlayPreview,
+        label: "Play external preview",
+    },
+    SheetEntry {
+        command: Command::PullFrame,
+        label: "Pull frame at playhead",
+    },
+    SheetEntry {
+        command: Command::SetIn,
+        label: "Set In to playhead",
+    },
+    SheetEntry {
+        command: Command::SetOut,
+        label: "Set Out to playhead",
+    },
+    SheetEntry {
+        command: Command::SeekBack,
+        label: "Seek back 1 s",
+    },
+    SheetEntry {
+        command: Command::SeekForward,
+        label: "Seek forward 1 s",
+    },
+    SheetEntry {
+        command: Command::SeekBackFine,
+        label: "Seek back 0.1 s",
+    },
+    SheetEntry {
+        command: Command::SeekForwardFine,
+        label: "Seek forward 0.1 s",
+    },
+    SheetEntry {
+        command: Command::SeekStart,
+        label: "Jump to range start",
+    },
+    SheetEntry {
+        command: Command::SeekEnd,
+        label: "Jump to range end",
+    },
+];
+
+const CONCAT_SHEET: &[SheetEntry] = &[
+    SheetEntry {
+        command: Command::AddFiles,
+        label: "Add clips to the sequence",
+    },
+    SheetEntry {
+        command: Command::SeekBack,
+        label: "Move selected clip earlier",
+    },
+    SheetEntry {
+        command: Command::SeekForward,
+        label: "Move selected clip later",
+    },
+    SheetEntry {
+        command: Command::SelectPrevious,
+        label: "Select previous clip",
+    },
+    SheetEntry {
+        command: Command::SelectNext,
+        label: "Select next clip",
+    },
+    SheetEntry {
+        command: Command::Delete,
+        label: "Remove selected clip",
+    },
+    SheetEntry {
+        command: Command::Export,
+        label: "Export the sequence",
+    },
+];
+
+const COVER_SHEET: &[SheetEntry] = &[
+    SheetEntry {
+        command: Command::NextBackground,
+        label: "Next background",
+    },
+    SheetEntry {
+        command: Command::PrevBackground,
+        label: "Previous background",
+    },
+    SheetEntry {
+        command: Command::SwapTeams,
+        label: "Swap home and away (with scores)",
+    },
+    SheetEntry {
+        command: Command::ToggleStrict,
+        label: "Toggle strict mode",
+    },
+    SheetEntry {
+        command: Command::GenerateCover,
+        label: "Generate cover",
+    },
+];
+
+/// Global section plus the section for the active tool.
+pub(crate) fn sheet(tool: Tool) -> [SheetSection; 2] {
+    let tool_section = match tool {
+        Tool::Crop => SheetSection {
+            title: "Crop & Trim",
+            entries: CROP_SHEET,
+        },
+        Tool::Concat => SheetSection {
+            title: "Concat",
+            entries: CONCAT_SHEET,
+        },
+        Tool::Cover => SheetSection {
+            title: "Cover",
+            entries: COVER_SHEET,
+        },
+    };
+    [
+        SheetSection {
+            title: "Global",
+            entries: GLOBAL_SHEET,
+        },
+        tool_section,
+    ]
+}
+
+impl SheetEntry {
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// Every keystroke bound to this command, e.g. `"⌫ / ⌦"`.
+    pub(crate) fn keys(&self) -> String {
+        BINDINGS
+            .iter()
+            .filter(|bind| bind.command == self.command)
+            .map(display_bind)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+fn display_bind(bind: &Bind) -> String {
+    let mut text = String::new();
+    if bind.primary {
+        text.push('⌘');
+    }
+    if bind.shift {
+        text.push('⇧');
+    }
+    text.push_str(&display_key(bind.key));
+    text
+}
+
+fn display_key(key: &str) -> String {
+    match key {
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "space" => "Space".into(),
+        "escape" => "Esc".into(),
+        "backspace" => "⌫".into(),
+        "delete" => "⌦".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "/" => "?".into(),
+        other => other.to_uppercase(),
     }
 }
 
@@ -248,10 +469,12 @@ impl CropPreview {
             Command::Dismiss => {
                 let had_overlay = self.cover_team_menu.is_some()
                     || self.cover_date_picker
-                    || self.cover_edit_field.is_some();
+                    || self.cover_edit_field.is_some()
+                    || self.show_shortcuts;
                 self.cover_team_menu = None;
                 self.cover_date_picker = false;
                 self.cover_edit_field = None;
+                self.show_shortcuts = false;
                 had_overlay
             }
 
@@ -436,6 +659,11 @@ impl CropPreview {
                 self.cover_generate(cx);
                 true
             }
+
+            Command::ToggleHelp => {
+                self.show_shortcuts = !self.show_shortcuts;
+                true
+            }
         }
     }
 }
@@ -512,6 +740,33 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_opens_the_sheet() {
+        assert_eq!(resolve(&with(shift(), "/")), Some(Command::ToggleHelp));
+    }
+
+    /// The cheat sheet must never advertise a command that has no keystroke.
+    #[test]
+    fn every_sheet_row_has_a_binding() {
+        for tool in [Tool::Crop, Tool::Concat, Tool::Cover] {
+            for section in sheet(tool) {
+                assert!(
+                    !section.entries.is_empty(),
+                    "{} section is empty",
+                    section.title
+                );
+                for entry in section.entries {
+                    assert!(
+                        !entry.keys().is_empty(),
+                        "{} / {} has no keystroke",
+                        section.title,
+                        entry.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unbound_and_blocked_combos_are_ignored() {
         assert_eq!(resolve(&keystroke("q")), None);
         // shift/primary variants that have no binding must not fall through.
@@ -520,5 +775,99 @@ mod tests {
         // alt is reserved for the OS / dead keys.
         assert_eq!(resolve(&with(alt(), "left")), None);
         assert_eq!(resolve(&with(alt(), "s")), None);
+    }
+}
+
+impl CropPreview {
+    /// Modal cheat sheet, generated from [`BINDINGS`] so the keys shown are the
+    /// keys that actually resolve.
+    pub(crate) fn render_shortcuts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let sections = sheet(self.active_tool);
+
+        let mut card = div()
+            .id("shortcuts-card")
+            .w(px(520.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_md()
+            .shadow_lg()
+            .text_color(rgb(TEXT))
+            .on_click(cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child("Keyboard shortcuts"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Esc or ? to close"),
+                    ),
+            );
+
+        for section in sections {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(section.title));
+            for entry in section.entries {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(0x23272d))
+                        .child(div().text_sm().text_color(rgb(TEXT)).child(entry.label()))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .bg(rgb(PANEL_ALT))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgb(TEXT))
+                                .child(entry.keys()),
+                        ),
+                );
+            }
+            card = card.child(rows);
+        }
+
+        div()
+            .id("shortcuts-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000aa))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.show_shortcuts = false;
+                cx.notify();
+            }))
+            .child(card)
+            .into_any_element()
     }
 }

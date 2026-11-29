@@ -50,6 +50,7 @@ pub(crate) struct CropPreview {
     pub(crate) cover_date_picker: bool,
     pub(crate) cover_calendar_month: chrono::NaiveDate,
     pub(crate) cover_edit_field: Option<u8>,
+    pub(crate) show_shortcuts: bool,
 }
 
 impl CropPreview {
@@ -109,6 +110,7 @@ impl CropPreview {
                 .with_day(1)
                 .unwrap_or_else(|| chrono::Local::now().date_naive()),
             cover_edit_field: None,
+            show_shortcuts: false,
         }
     }
 }
@@ -124,7 +126,9 @@ impl gpui::Render for CropPreview {
             Tool::Concat => self.render_concat(cx),
             Tool::Cover => self.render_cover(cx),
         };
-        let overlay: gpui::AnyElement = if self.cover_team_menu.is_some() {
+        let overlay: gpui::AnyElement = if self.show_shortcuts {
+            self.render_shortcuts(cx)
+        } else if self.cover_team_menu.is_some() {
             self.render_team_picker(cx)
         } else if self.cover_date_picker {
             self.render_date_picker(cx)
