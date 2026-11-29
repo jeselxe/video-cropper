@@ -8,7 +8,7 @@ macOS desktop, with the GPUI application as the intended product direction. Wind
 
 ## Stack
 
-Current Tauri + React/TypeScript application with a Rust/FFmpeg backend; the GPUI macOS implementation is the candidate replacement and should become the product if it is more performant and maintainable.
+Native Rust desktop application built with GPUI, driving external `ffmpeg` / `ffprobe` / `ffplay` processes. The previous Tauri + React/TypeScript implementation has been removed.
 
 ## Users
 
@@ -38,16 +38,16 @@ A fast, local, focused clip-preparation tool for sports editors: exact trim and 
 - Concat workflow for ordering multiple clips.
 - Match-cover generation for YouTube thumbnails: teams, score, competition, matchday, date, background, and strict-mode validation, rendered as a 1280×720 JPEG.
 - The cover renderer is a local Python/Pillow tool copied into `cover-generator/` with its team registry, logos, and backgrounds.
-- Smooth preview is a product goal; current frame-extraction preview is an interim implementation.
+- In-app preview playback with audio, scrubbing cache and automatic low-resolution proxies for heavy footage.
 - Export uses FFmpeg with input seeking, crop, H.264 encoding, and exact selected duration.
 - FFmpeg/ffplay are external system dependencies; bundling is explicitly not required.
-- The current GPUI implementation is a demo; feature parity with the Tauri cropper is the next milestone.
+- The GPUI implementation is now the product; further work is refinement and platform hardening rather than a Tauri-to-GPUI port.
 
 ## Evidence on Hand
 
-- `README.md` documents the existing cropper features, keyboard trim controls, and Tauri/FFmpeg architecture.
-- `src-tauri/src/ffmpeg.rs` contains the working export and progress logic.
-- `gpui-demo/` contains the macOS native crop, timeline, concat-track, and preview experiment.
+- `README.md` documents the cropper features, keyboard controls, preview engine and FFmpeg architecture.
+- `src/preview.rs` contains the headless playback engine; `src/media.rs`, `src/audio.rs` and `src/proxy.rs` are its adapters.
+- `docs/` contains architecture and agent workflow notes.
 - No customer testimonials, benchmark data, or published product claims exist yet; future work must not invent them.
 
 ## Product Principles

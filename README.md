@@ -1,113 +1,140 @@
-# ✂️ Video Cropper
+# Video Cropper
 
-## 📝 Description
+A native desktop clip-preparation tool for sports editors, built with **GPUI**
+(the Zed UI framework). It drives local `ffmpeg` / `ffprobe` / `ffplay`
+processes for cropping, trimming, concatenating clips and generating match
+covers — no bundled encoder and no server.
 
-Video Cropper is a fast, cross-platform desktop application built with **Tauri** (Rust) and **React/TypeScript**. It provides a straightforward interface for performing common video preparation tasks: **cropping** and **trimming** video clips using the high-performance **FFmpeg** library in the backend.
+The app is macOS-first. The previous Tauri + React implementation has been
+removed; this Rust application is now the product.
 
-This tool is designed for quickly isolating a segment of a video and adjusting its aspect ratio without relying on heavy, full-featured video editors.
+## Running
 
------
+```sh
+cargo run
+```
 
-## ✨ Features
+Requirements:
 
-  * **Intuitive UI:** Built with React/TypeScript and **Vanilla CSS** for a clean, responsive interface.
-  * **Video Cropping:** Visually select and define the crop area directly on the video player.
-  * **Clip Trimming:** Use a timeline selector to define precise start (`-ss`) and end (`-to`) points for the exported video segment.
-  * **FFmpeg Powered:** Leverages the native performance of FFmpeg through a Rust backend for fast and reliable processing.
-  * **Cross-Platform:** Built with Tauri for a small bundle size and native performance on Windows, macOS, and Linux.
+- `ffmpeg`, `ffprobe` and `ffplay` on `PATH`
+- **Cover tab only:** `pipenv` plus the renderer in `cover-generator/`
+  (it installs Pillow into its own venv on first use)
 
------
+## Tools
 
-##  Usage
+| Tab | What it does |
+| --- | --- |
+| **Crop & Trim** | Open a video, scrub the timeline, drag the crop box, set In/Out, play the selected range in the app with sound and a Full/Fast quality toggle (`ffplay` remains a fallback), then export a cropped clip with `libx264`. |
+| **Concat** | Add clips, reorder them, preview the sequence as a clip strip, then stream-copy concatenate (`-c copy`). |
+| **Cover** | Pick teams, scores, matchday, date, competition and a background, then render a 1280×720 cover through the Python renderer. |
 
-You can drag the video player to adjust the crop area.
+Everything that shells out runs on a worker thread and reports back through the
+UI executor, so the window keeps painting during an export. The status bar and
+the thin progress strip under the toolbar follow the active job.
 
-Also you can select the video segment by clicking and dragging on the timeline handles. When a handle is selected, you can also use the keyboard controls to fine-tune the start and end points.
+## Preview playback
 
-### Summary of Keyboard Controls:
+The Crop & Trim preview is a real player backed by the headless engine in
+`src/preview.rs`:
 
-| Key Combination | Step Size | Precision Level |
-| :--- | :--- | :--- |
-| **←** or **→** | **0.1 seconds** | Normal Trim |
-| **Shift + ←** or **Shift + →** | **1.0 second** | Coarse Jump |
-| **Alt/Option + ←** or **Alt/Option + →** | **0.01 seconds** | Fine Adjustment (High Precision) |
+- **Playback** runs inside the preview stage with audio from a `cpal` output
+  sink. The audio position is the master clock; late frames are dropped.
+- **Scrubbing** uses a byte-bounded LRU of decoded frames and requests lower
+  resolution stills while the playhead is held.
+- **Heavy footage** (4K HEVC and larger) automatically builds a 640×360
+  H.264/AAC proxy of the selected range in the background. Proxies are cached
+  in the system temp directory and reused until the source, crop or range
+  changes.
 
------
+## Keyboard shortcuts
 
-## 💻 Technologies Used
+Press <kbd>?</kbd> anywhere to open the built-in cheat sheet; it is generated
+from the same table that resolves the keystrokes (`src/keys.rs`), so it always
+shows what is actually bound.
 
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| **Framework** | **Tauri** | Handles the native window, filesystem access, and communication between the frontend and Rust. |
-| **Backend Logic** | **Rust** | Manages the FFmpeg command execution and event handling for progress, completion, and errors. |
-| **FFmpeg** | Command-Line Tool | The core video processing engine (trimming, cropping, format handling). |
-| **Frontend** | **React & TypeScript** | Component logic, state management, and event listeners. |
-| **UI/Styling** | **Vanilla CSS** | Styling the UI components. |
+### Global
 
------
+| Keys | Action |
+| --- | --- |
+| <kbd>?</kbd> | Show / hide the shortcut sheet |
+| <kbd>Esc</kbd> | Close the sheet, team menu, date picker or score field |
+| <kbd>⌘</kbd><kbd>1</kbd> | Switch to **Crop & Trim** |
+| <kbd>⌘</kbd><kbd>2</kbd> | Switch to **Concat** |
+| <kbd>⌘</kbd><kbd>3</kbd> | Switch to **Cover** |
+| <kbd>⌘</kbd><kbd>O</kbd> | Open a video (Crop) / add clips (Concat) |
+| <kbd>⌘</kbd><kbd>E</kbd> | Export clip (Crop) / export sequence (Concat) / generate cover (Cover) |
 
-## 🚀 Installation & Setup
+On Windows and Linux <kbd>⌘</kbd> means <kbd>Ctrl</kbd> (`Modifiers::secondary`).
 
-### Prerequisites
+### Crop & Trim
 
-You must have the following installed:
+| Keys | Action |
+| --- | --- |
+| <kbd>Space</kbd> | Play or pause the cropped range in the preview stage |
+| <kbd>J</kbd> / <kbd>L</kbd> | Rewind / fast-forward 1 s |
+| <kbd>K</kbd> | Pause playback |
+| <kbd>F</kbd> | Pull the preview frame at the playhead |
+| <kbd>I</kbd> | Set **In** to the playhead |
+| <kbd>O</kbd> | Set **Out** to the playhead |
+| <kbd>←</kbd> / <kbd>→</kbd> | Seek back / forward 1 s |
+| <kbd>⇧</kbd><kbd>←</kbd> / <kbd>⇧</kbd><kbd>→</kbd> | Seek back / forward 0.1 s |
+| <kbd>Home</kbd> / <kbd>End</kbd> | Jump to range start / end |
 
-  * **Rust and Cargo:** Follow the official Rust installation guide.
-  * **Node.js and npm/yarn:** For the frontend dependencies.
-  * **FFmpeg:** Ensure the `ffmpeg` executable is installed and available in your system's **PATH**.
+### Concat
 
-### Steps
+| Keys | Action |
+| --- | --- |
+| <kbd>⌘</kbd><kbd>O</kbd> | Add clips to the sequence |
+| <kbd>←</kbd> / <kbd>→</kbd> | Move the selected clip earlier / later |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | Select the previous / next clip |
+| <kbd>⌫</kbd> or <kbd>⌦</kbd> | Remove the selected clip |
+| <kbd>⌘</kbd><kbd>E</kbd> | Export the sequence |
 
-1.  **Clone the Repository:**
+### Cover
 
-    ```bash
-    git clone https://github.com/jeselxe/video-cropper.git
-    cd video-cropper
-    ```
+| Keys | Action |
+| --- | --- |
+| <kbd>B</kbd> / <kbd>⇧</kbd><kbd>B</kbd> | Next / previous background |
+| <kbd>S</kbd> | Swap home and away (scores swap with them) |
+| <kbd>T</kbd> | Toggle strict mode |
+| <kbd>G</kbd> | Generate the cover |
 
-2.  **Install Frontend Dependencies:**
+While a score or matchday field is focused it owns the keyboard: only digits,
+<kbd>⌫</kbd>, <kbd>Enter</kbd> and <kbd>Esc</kbd> are handled, so typing a score
+can never trigger a shortcut.
 
-    ```bash
-    npm install
-    # or
-    yarn install
-    ```
+## Layout
 
-3.  **Run in Development Mode (Recommended):**
-    This command starts the React development server and the Tauri application concurrently.
+```
+src/
+  main.rs      window setup, keystroke routing
+  app.rs       CropPreview state, root render, overlays
+  keys.rs      BINDINGS table, command dispatch, cheat sheet
+  bg.rs        worker-thread + foreground-poll helpers
+  child.rs     killable child-process sessions
+  media.rs     probe / frame worker / seeking / playback adapter
+  preview.rs   headless preview engine: transport, cache, audio, proxy state
+  audio.rs     cpal output sink and PCM decoder
+  proxy.rs     background preview proxy builder
+  crop.rs      Crop & Trim tab
+  concat.rs    Concat tab, concat export with progress
+  cover.rs     Cover tab, Python renderer bridge
+  export.rs    ffmpeg clip export + shared -progress parsing
+  model.rs     shared types and design tokens
+  widgets.rs   buttons, panels, timeline, progress bar
+  utils.rs     time formatting, duration probing, temp cleanup
+docs/          architecture notes and agent workflow docs
+.scratch/      local issue tracker (specs and tickets)
+```
 
-    ```bash
-    npm run tauri dev
-    ```
+## Tests
 
-4.  **Build the Production Binary:**
-    This command packages the app into a final installer/executable for your platform.
+```sh
+cargo test
+```
 
-    ```bash
-    npm run tauri build
-    ```
-
------
-
-## ⚙️ Core Implementation Details
-
-### Frontend (React/TypeScript)
-
-  * A primary **`useEffect` hook** sets up and tears down listeners for backend events (`ffmpeg-progress`, `ffmpeg-finished`, `ffmpeg-error`).
-  * The **`addLogEntry`** function handles logging and includes **client-side deduplication logic** to prevent log spam from highly verbose FFmpeg progress updates.
-
-### Backend (Rust/Tauri)
-
-The core logic resides in the **`process_video`** command:
-
-1.  **Argument Construction:** FFmpeg arguments are dynamically built based on the user's selected clip **selection** (`-ss`, `-to`) and **crop area** (`-filter:v`).
-2.  **Asynchronous Monitoring:** An `async_runtime::spawn` block monitors the spawned FFmpeg command for `Stderr` (progress), `Terminated` (exit status), and `Error` (command failure) events.
-3.  **Event Emission:** Progress lines are emitted as `"ffmpeg-progress"`. The final status is determined by the command's exit code (`0` for success $\rightarrow$ `"ffmpeg-finished"`, non-zero for failure $\rightarrow$ `"ffmpeg-error"`).
-
------
-
-## 📄 License
-
-This project is licensed under the **MIT License**.
-
-The MIT License grants unrestricted use, modification, and distribution of the code. For more details, see the `LICENSE` file in the repository root.
+The preview engine is covered at its command/update seam with a manual clock,
+scripted frame source and scriptable audio sink. The keymap is covered by unit
+tests: plain bindings, modifier variants, deliberately blocked combos (`alt`,
+unbound `⇧`/`⌘` variants) and a guard that every cheat-sheet row actually has a
+keystroke bound to it.
