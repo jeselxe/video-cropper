@@ -259,6 +259,20 @@ impl CropPreview {
                             .text_color(rgb(if self.looping { ACCENT } else { MUTED }))
                             .child(if self.looping { "loop on" } else { "loop off" }),
                     )
+                    .when(
+                        matches!(
+                            self.proxy_status,
+                            crate::preview::ProxyStatus::Preparing { .. }
+                        ),
+                        |row| {
+                            row.child(w::button_cx(
+                                cx,
+                                "Cancel build",
+                                "cancel-proxy",
+                                |t, _, cx| t.cancel_proxy(cx),
+                            ))
+                        },
+                    )
                     .child(w::button(cx, "ffplay", "play-preview", |t, _| {
                         t.play_external_preview();
                     }))

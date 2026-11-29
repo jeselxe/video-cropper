@@ -50,6 +50,7 @@ pub(crate) struct ExportState {
 pub(crate) struct ProbeStream {
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
+    pub(crate) codec_name: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

@@ -20,7 +20,16 @@ pub(crate) fn stream_progress(
     let Some(stderr) = child.stderr.take() else {
         return;
     };
-    let reader = BufReader::new(stderr);
+    stream_progress_from(BufReader::new(stderr), state, report);
+}
+
+/// Same as [`stream_progress`], but over any progress stream. The proxy
+/// builder keeps the child process killable while this reader drains stderr.
+pub(crate) fn stream_progress_from(
+    reader: impl BufRead,
+    state: &mut ExportState,
+    report: &mut dyn FnMut(ExportState),
+) {
     let mut out_time: Option<String> = None;
     for line in reader.lines().map_while(Result::ok) {
         let line = line.trim().to_string();

@@ -42,7 +42,11 @@ pub(crate) fn probe_duration(path: &str) -> f32 {
 /// Remove temp artefacts this app left behind (crashes skip the normal
 /// cleanup): preview frames and concat manifests older than `max_age`.
 pub(crate) fn clean_stale_temp_files(max_age: std::time::Duration) {
-    const PREFIXES: [&str; 2] = ["gpui-cropper-preview-", "gpui-concat-list-"];
+    const PREFIXES: [&str; 3] = [
+        "gpui-cropper-preview-",
+        "gpui-concat-list-",
+        "gpui-cropper-proxy-",
+    ];
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };

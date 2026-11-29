@@ -12,7 +12,8 @@ use crate::app::CropPreview;
 use crate::bg;
 use crate::model::*;
 use crate::preview::{
-    FrameRequest, FrameResult, FrameSource, PreviewQuality, RawFrame, StreamRequest, STREAM_FPS,
+    FrameRequest, FrameResult, FrameSource, PreviewQuality, RawFrame, SourceProfile, StreamRequest,
+    STREAM_FPS,
 };
 
 const STREAM_WIDTH: u32 = 640;
@@ -25,6 +26,8 @@ pub(crate) struct ProbeMeta {
     pub(crate) w: f32,
     pub(crate) h: f32,
     pub(crate) duration: f32,
+    pub(crate) codec: String,
+    pub(crate) identity: String,
 }
 
 struct StreamControl {
@@ -240,7 +243,7 @@ fn run_stream(
     }
 }
 
-fn stream_filter(crop: Option<CropRect>) -> String {
+pub(crate) fn stream_filter(crop: Option<CropRect>) -> String {
     let mut filters = vec![format!("fps={STREAM_FPS}")];
     if let Some(crop) = crop {
         let x = (crop.x.max(0.0) as u32) & !1;
@@ -277,7 +280,7 @@ fn probe_meta(path: &str) -> Option<ProbeMeta> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height:format=duration",
+            "stream=width,height,codec_name:format=duration",
             "-of",
             "json",
             path,
@@ -288,6 +291,7 @@ fn probe_meta(path: &str) -> Option<ProbeMeta> {
     let stream = resp.streams.first().cloned().unwrap_or(ProbeStream {
         width: None,
         height: None,
+        codec_name: None,
     });
     let (Some(w), Some(h)) = (stream.width, stream.height) else {
         return None;
@@ -302,7 +306,21 @@ fn probe_meta(path: &str) -> Option<ProbeMeta> {
         w: w as f32,
         h: h as f32,
         duration,
+        codec: stream.codec_name.unwrap_or_else(|| "unknown".into()),
+        identity: source_identity(path),
     })
+}
+
+fn source_identity(path: &str) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let metadata = std::fs::metadata(path).ok();
+    let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = metadata
+        .and_then(|m| m.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0);
+    format!("{}|{}|{}", canonical.display(), size, modified)
 }
 
 fn extract_frame_at(video: &str, time: f32, quality: PreviewQuality) -> Result<RawFrame, String> {
@@ -373,6 +391,7 @@ impl CropPreview {
         self.current_time = 0.0;
         self.dropped_frames = 0;
         self.scrubbing = false;
+        self.proxy_status = crate::preview::ProxyStatus::Unknown;
         self.replace_frame_image(None, cx);
         self.engine.set_preview_quality(PreviewQuality::Full);
         self.engine.load(&display);
@@ -383,7 +402,7 @@ impl CropPreview {
         bg::run(
             cx,
             move || probe_meta(&probe_path),
-            move |this, meta, _cx| match meta {
+            move |this, meta, cx| match meta {
                 Some(meta) => {
                     this.video_w = meta.w;
                     this.video_h = meta.h;
@@ -401,8 +420,17 @@ impl CropPreview {
                         w: meta.w,
                         h: meta.h,
                     };
+                    this.engine.set_profile(SourceProfile {
+                        identity: meta.identity,
+                        path: display.clone(),
+                        width: meta.w as u32,
+                        height: meta.h as u32,
+                        codec: meta.codec,
+                        duration: meta.duration,
+                    });
                     this.engine.set_range(this.start, this.end);
                     this.export_status = "Idle".into();
+                    this.ensure_frame_poller(cx);
                 }
                 None => {
                     this.export_status = format!("Could not probe {display}");
@@ -447,6 +475,11 @@ impl CropPreview {
     pub(crate) fn toggle_loop(&mut self) {
         self.looping = !self.looping;
         self.engine.set_looping(self.looping);
+    }
+
+    pub(crate) fn cancel_proxy(&mut self, cx: &mut Context<Self>) {
+        self.engine.cancel_proxy();
+        self.ensure_frame_poller(cx);
     }
 
     /// Toggle in-app playback of the selected range.
@@ -506,6 +539,10 @@ impl CropPreview {
                                 }
                                 if this.audio_status != update.audio {
                                     this.audio_status = update.audio.clone();
+                                    changed = true;
+                                }
+                                if this.proxy_status != update.proxy {
+                                    this.proxy_status = update.proxy.clone();
                                     changed = true;
                                 }
                                 if let Some(raw) = update.frame {

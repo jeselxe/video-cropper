@@ -19,6 +19,7 @@ pub(crate) struct CropPreview {
     pub(crate) current_time: f32,
     pub(crate) dropped_frames: u32,
     pub(crate) audio_status: crate::preview::AudioStatus,
+    pub(crate) proxy_status: crate::preview::ProxyStatus,
     pub(crate) audio_muted: bool,
     pub(crate) volume: f32,
     pub(crate) frame_image: Option<Arc<gpui::RenderImage>>,
@@ -81,13 +82,15 @@ impl CropPreview {
             current_time: 0.0,
             dropped_frames: 0,
             audio_status: crate::preview::AudioStatus::Silent,
+            proxy_status: crate::preview::ProxyStatus::Unknown,
             audio_muted: false,
             volume: 1.0,
             frame_image: None,
-            engine: crate::preview::PreviewEngine::with_audio_sink(
+            engine: crate::preview::PreviewEngine::with_ports(
                 Box::new(crate::preview::RealClock::new()),
                 Box::new(crate::media::FfmpegFrameSource::new()),
                 Box::new(crate::audio::CpalAudioSink::new()),
+                Box::new(crate::proxy::FfmpegProxyBuilder::new()),
             ),
             frame_polling: false,
             processing: false,
@@ -162,6 +165,15 @@ impl gpui::Render for CropPreview {
         } else {
             self.export.lock().unwrap().progress
         };
+        let proxy_progress = match &self.proxy_status {
+            crate::preview::ProxyStatus::Preparing { progress } => *progress as f32 / 100.0,
+            _ => 0.0,
+        };
+        let progress = if self.processing || self.concat_exporting {
+            export_progress
+        } else {
+            proxy_progress
+        };
 
         div()
             .relative()
@@ -235,12 +247,11 @@ impl gpui::Render for CropPreview {
             )
             .child(div().flex_1().p_3().child(body))
             .child(
-                div().h(px(3.0)).w_full().bg(rgb(PANEL_ALT)).child(
-                    div()
-                        .h(px(3.0))
-                        .w(gpui::relative(export_progress))
-                        .bg(rgb(ACCENT)),
-                ),
+                div()
+                    .h(px(3.0))
+                    .w_full()
+                    .bg(rgb(PANEL_ALT))
+                    .child(div().h(px(3.0)).w(gpui::relative(progress)).bg(rgb(ACCENT))),
             )
             .child(
                 div()
@@ -259,6 +270,10 @@ impl gpui::Render for CropPreview {
                         format!("Exporting… {:.0}%", export_progress * 100.0)
                     } else if self.concat_exporting {
                         format!("Concatenating… {:.0}%", export_progress * 100.0)
+                    } else if let crate::preview::ProxyStatus::Preparing { progress } =
+                        self.proxy_status
+                    {
+                        format!("Building preview… {progress}%")
                     } else {
                         crate::keys::hint(self.active_tool).to_string()
                     }),

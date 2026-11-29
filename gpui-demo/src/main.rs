@@ -9,6 +9,7 @@ mod keys;
 mod media;
 mod model;
 mod preview;
+mod proxy;
 mod utils;
 mod widgets;
 
