@@ -223,6 +223,7 @@ impl CropPreview {
 
     pub(crate) fn render_concat(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let concat_total: f32 = self.concat_durations.iter().sum::<f32>().max(1.0);
+        let exporting = self.concat_exporting;
         let mut concat_clips = Vec::new();
         for (i, path) in self.concat_files.iter().enumerate() {
             let dur = self.concat_durations.get(i).copied().unwrap_or(1.0);
@@ -400,8 +401,8 @@ impl CropPreview {
                                     .child("Order here is the order FFmpeg concatenates. Use Move to reorder."),
                             ),
                     )
-                    .child(
-                        widgets::panel()
+                    .child({
+                        let mut export_panel = widgets::panel()
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -414,20 +415,12 @@ impl CropPreview {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(rgb(if self.concat_exporting {
-                                        PANEL_ALT
-                                    } else {
-                                        ACCENT
-                                    }))
-                                    .text_color(rgb(if self.concat_exporting {
-                                        MUTED
-                                    } else {
-                                        0xffffff
-                                    }))
+                                    .bg(rgb(if exporting { PANEL_ALT } else { ACCENT }))
+                                    .text_color(rgb(if exporting { MUTED } else { 0xffffff }))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(0x2f74e0)))
-                                    .child(if self.concat_exporting {
+                                    .child(if exporting {
                                         "Concatenating…"
                                     } else {
                                         "Export sequence"
@@ -436,22 +429,18 @@ impl CropPreview {
                                         this.export_concat(cx);
                                         cx.notify();
                                     })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("Concat uses stream copy. Keep clips from the same camera and recording mode for clean results."),
-                            ),
-                    )
-                    .child(
-                        widgets::panel()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(widgets::section_label("Progress"))
-                            .child(widgets::progress_bar(self.concat_export.clone())),
-                    ),
+                            );
+                        if exporting {
+                            export_panel = export_panel
+                                .child(widgets::progress_bar(self.concat_export.clone()));
+                        }
+                        export_panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("Concat uses stream copy. Keep clips from the same camera and recording mode for clean results."),
+                        )
+                    }),
             )
             .into_any_element()
     }
