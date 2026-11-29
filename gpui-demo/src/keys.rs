@@ -16,6 +16,9 @@ pub(crate) enum Command {
     AddFiles,
     Export,
     TogglePlayback,
+    Rewind,
+    Pause,
+    FastForward,
     PullFrame,
     SetIn,
     SetOut,
@@ -87,6 +90,24 @@ const BINDINGS: &[Bind] = &[
         primary: false,
         shift: false,
         command: Command::TogglePlayback,
+    },
+    Bind {
+        key: "j",
+        primary: false,
+        shift: false,
+        command: Command::Rewind,
+    },
+    Bind {
+        key: "k",
+        primary: false,
+        shift: false,
+        command: Command::Pause,
+    },
+    Bind {
+        key: "l",
+        primary: false,
+        shift: false,
+        command: Command::FastForward,
     },
     Bind {
         key: "f",
@@ -283,6 +304,18 @@ const CROP_SHEET: &[SheetEntry] = &[
     SheetEntry {
         command: Command::TogglePlayback,
         label: "Play or pause in-app",
+    },
+    SheetEntry {
+        command: Command::Rewind,
+        label: "Rewind 1 s",
+    },
+    SheetEntry {
+        command: Command::Pause,
+        label: "Pause playback",
+    },
+    SheetEntry {
+        command: Command::FastForward,
+        label: "Fast-forward 1 s",
     },
     SheetEntry {
         command: Command::PullFrame,
@@ -523,6 +556,30 @@ impl CropPreview {
                 true
             }
 
+            Command::Rewind | Command::FastForward => {
+                if self.active_tool != Tool::Crop || self.video_path.is_none() {
+                    return false;
+                }
+                let direction = if command == Command::Rewind {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.seek_by(direction, cx);
+                true
+            }
+
+            Command::Pause => {
+                if self.active_tool != Tool::Crop
+                    || self.video_path.is_none()
+                    || !self.engine.is_playing()
+                {
+                    return false;
+                }
+                self.pause_playback(cx);
+                true
+            }
+
             Command::PullFrame => {
                 if self.video_path.is_some() {
                     self.refresh_frame(cx);
@@ -588,9 +645,9 @@ impl CropPreview {
                     return false;
                 }
                 let time = if command == Command::SeekStart {
-                    0.0
+                    self.start
                 } else {
-                    self.duration
+                    self.end
                 };
                 self.seek_to(time, cx);
                 true
@@ -714,6 +771,9 @@ mod tests {
         assert_eq!(resolve(&keystroke("left")), Some(Command::SeekBack));
         assert_eq!(resolve(&keystroke("right")), Some(Command::SeekForward));
         assert_eq!(resolve(&keystroke("space")), Some(Command::TogglePlayback));
+        assert_eq!(resolve(&keystroke("j")), Some(Command::Rewind));
+        assert_eq!(resolve(&keystroke("k")), Some(Command::Pause));
+        assert_eq!(resolve(&keystroke("l")), Some(Command::FastForward));
         assert_eq!(resolve(&keystroke("f")), Some(Command::PullFrame));
         assert_eq!(resolve(&keystroke("i")), Some(Command::SetIn));
         assert_eq!(resolve(&keystroke("o")), Some(Command::SetOut));
@@ -770,10 +830,12 @@ mod tests {
         assert_eq!(resolve(&keystroke("q")), None);
         // shift/primary variants that have no binding must not fall through.
         assert_eq!(resolve(&with(shift(), "space")), None);
+        assert_eq!(resolve(&with(shift(), "j")), None);
         assert_eq!(resolve(&with(cmd(), "f")), None);
         // alt is reserved for the OS / dead keys.
         assert_eq!(resolve(&with(alt(), "left")), None);
         assert_eq!(resolve(&with(alt(), "s")), None);
+        assert_eq!(resolve(&with(alt(), "k")), None);
     }
 }
 

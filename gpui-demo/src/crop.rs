@@ -247,6 +247,18 @@ impl CropPreview {
                             t.toggle_playback(cx);
                         },
                     ))
+                    .child(w::button_cx(cx, "Stop", "stop-playback", |t, _, cx| {
+                        t.stop_playback(cx);
+                    }))
+                    .child(w::button_cx(cx, "Loop", "toggle-loop", |t, _, _| {
+                        t.toggle_loop();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(if self.looping { ACCENT } else { MUTED }))
+                            .child(if self.looping { "loop on" } else { "loop off" }),
+                    )
                     .child(w::button(cx, "ffplay", "play-preview", |t, _| {
                         t.play_external_preview();
                     }))

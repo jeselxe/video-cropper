@@ -58,6 +58,8 @@ On Windows and Linux <kbd>⌘</kbd> means <kbd>Ctrl</kbd> (`Modifiers::secondary
 | Keys | Action |
 | --- | --- |
 | <kbd>Space</kbd> | Play or pause the cropped range in the preview stage |
+| <kbd>J</kbd> / <kbd>L</kbd> | Rewind / fast-forward 1 s |
+| <kbd>K</kbd> | Pause playback |
 | <kbd>F</kbd> | Pull the preview frame at the playhead |
 | <kbd>I</kbd> | Set **In** to the playhead |
 | <kbd>O</kbd> | Set **Out** to the playhead |

@@ -193,6 +193,7 @@ pub(crate) struct PreviewEngine {
     range_end: f32,
     crop: Option<CropRect>,
     playing: bool,
+    looping: bool,
     play_from: f32,
     play_started_at: Option<Duration>,
     play_requested_at: Duration,
@@ -235,6 +236,7 @@ impl PreviewEngine {
             range_end: 0.0,
             crop: None,
             playing: false,
+            looping: false,
             play_from: 0.0,
             play_started_at: None,
             play_requested_at: Duration::ZERO,
@@ -302,7 +304,11 @@ impl PreviewEngine {
         self.range_end = end.max(self.range_start);
         if self.playing && self.position >= self.range_end {
             self.position = self.range_end;
-            self.finish_playback();
+            if self.looping {
+                self.restart_at_in();
+            } else {
+                self.finish_playback();
+            }
         }
     }
 
@@ -314,6 +320,10 @@ impl PreviewEngine {
             self.clear_cache();
         }
         self.crop = Some(crop);
+    }
+
+    pub(crate) fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
     }
 
     pub(crate) fn set_scrubbing(&mut self, scrubbing: bool) {
@@ -608,6 +618,39 @@ impl PreviewEngine {
         });
     }
 
+    pub(crate) fn stop(&mut self) {
+        if self.path.is_none() {
+            return;
+        }
+        self.playing = false;
+        self.source.stop_stream();
+        self.audio.stop();
+        self.audio_master = false;
+        self.audio_status = self.audio.status();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.cache_delivery = None;
+        self.position = self.range_start;
+        self.issue_request();
+    }
+
+    fn restart_at_in(&mut self) {
+        self.position = self.range_start;
+        self.play_from = self.position;
+        self.play_requested_at = self.clock.now();
+        self.start_audio();
+        self.ahead.clear();
+        self.last_frame_time = None;
+        self.cache_delivery = None;
+        self.source.stop_stream();
+        self.issue_stream();
+        self.state = if self.frame.is_some() {
+            PreviewState::Ready
+        } else {
+            PreviewState::Loading
+        };
+    }
+
     fn finish_playback(&mut self) {
         self.playing = false;
         self.source.stop_stream();
@@ -654,7 +697,11 @@ impl PreviewEngine {
             self.update_position(true);
             if self.position >= self.range_end {
                 self.position = self.range_end;
-                self.finish_playback();
+                if self.looping {
+                    self.restart_at_in();
+                } else {
+                    self.finish_playback();
+                }
             }
         }
         let mut delivered = self.drain_results(&mut dropped);
@@ -1430,6 +1477,41 @@ mod tests {
 
         assert!(!engine.is_playing());
         assert!(streams(&script).is_empty());
+    }
+
+    #[test]
+    fn loop_playback_restarts_at_in_at_out() {
+        let (mut engine, script, now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(1.0, 3.0);
+        engine.set_looping(true);
+        engine.seek(1.0);
+        engine.play();
+        assert_eq!(streams(&script).len(), 1);
+
+        *now.lock().unwrap() = Duration::from_secs(3);
+        let update = engine.tick();
+
+        assert!(update.playing);
+        approx(update.position, 1.0);
+        assert_eq!(streams(&script).len(), 2);
+        assert_eq!(streams(&script)[1].start, 1.0);
+    }
+
+    #[test]
+    fn stop_returns_to_the_range_start() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_range(1.0, 5.0);
+        engine.seek(3.0);
+        engine.play();
+
+        engine.stop();
+
+        assert!(!engine.is_playing());
+        let requests = requests(&script);
+        let still = requests.last().unwrap();
+        approx(still.time, 1.0);
     }
 
     // ---- scrubbing cache -----------------------------------------------

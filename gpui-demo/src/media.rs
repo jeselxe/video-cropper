@@ -432,6 +432,23 @@ impl CropPreview {
         self.engine.set_volume(self.volume);
     }
 
+    pub(crate) fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_playing() {
+            self.engine.pause();
+            self.ensure_frame_poller(cx);
+        }
+    }
+
+    pub(crate) fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.engine.stop();
+        self.ensure_frame_poller(cx);
+    }
+
+    pub(crate) fn toggle_loop(&mut self) {
+        self.looping = !self.looping;
+        self.engine.set_looping(self.looping);
+    }
+
     /// Toggle in-app playback of the selected range.
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if self.video_path.is_none() {
