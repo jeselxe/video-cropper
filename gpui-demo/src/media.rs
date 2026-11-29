@@ -11,12 +11,15 @@ use gpui::{Context, RenderImage};
 use crate::app::CropPreview;
 use crate::bg;
 use crate::model::*;
-use crate::preview::{FrameRequest, FrameResult, FrameSource, RawFrame, StreamRequest, STREAM_FPS};
+use crate::preview::{
+    FrameRequest, FrameResult, FrameSource, PreviewQuality, RawFrame, StreamRequest, STREAM_FPS,
+};
 
 const STREAM_WIDTH: u32 = 640;
 const STREAM_HEIGHT: u32 = 360;
 const STREAM_FRAME_BYTES: usize = (STREAM_WIDTH * STREAM_HEIGHT * 4) as usize;
 const STREAM_QUEUE: usize = 4;
+const TIMELINE_INSET: f32 = 20.0;
 
 pub(crate) struct ProbeMeta {
     pub(crate) w: f32,
@@ -50,7 +53,7 @@ impl FfmpegFrameSource {
                 while let Ok(newer) = still_rx.try_recv() {
                     job = newer;
                 }
-                let result = match extract_frame_at(&job.path, job.time) {
+                let result = match extract_frame_at(&job.path, job.time, job.quality) {
                     Ok(frame) => FrameResult {
                         seq: job.seq,
                         time: job.time,
@@ -302,7 +305,11 @@ fn probe_meta(path: &str) -> Option<ProbeMeta> {
     })
 }
 
-fn extract_frame_at(video: &str, time: f32) -> Result<RawFrame, String> {
+fn extract_frame_at(video: &str, time: f32, quality: PreviewQuality) -> Result<RawFrame, String> {
+    let width: usize = match quality {
+        PreviewQuality::Full => 1280,
+        PreviewQuality::Fast => 640,
+    };
     let output = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -317,7 +324,7 @@ fn extract_frame_at(video: &str, time: f32) -> Result<RawFrame, String> {
             "-frames:v",
             "1",
             "-vf",
-            "scale=1280:-2:force_original_aspect_ratio=decrease",
+            &format!("scale={width}:-2:force_original_aspect_ratio=decrease"),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -340,8 +347,7 @@ fn extract_frame_at(video: &str, time: f32) -> Result<RawFrame, String> {
         });
     }
 
-    const WIDTH: usize = 1280;
-    let row = WIDTH * 4;
+    let row = width * 4;
     if output.stdout.is_empty() {
         return Err("ffmpeg returned no preview frame".into());
     }
@@ -350,7 +356,7 @@ fn extract_frame_at(video: &str, time: f32) -> Result<RawFrame, String> {
     }
     let height = output.stdout.len() / row;
     Ok(RawFrame {
-        width: WIDTH as u32,
+        width: width as u32,
         height: height as u32,
         bgra: output.stdout,
     })
@@ -366,7 +372,9 @@ impl CropPreview {
         self.video_h = 0.0;
         self.current_time = 0.0;
         self.dropped_frames = 0;
+        self.scrubbing = false;
         self.replace_frame_image(None, cx);
+        self.engine.set_preview_quality(PreviewQuality::Full);
         self.engine.load(&display);
         self.ensure_frame_poller(cx);
         self.export_status = "Loading…".into();
@@ -549,6 +557,38 @@ impl CropPreview {
     pub(crate) fn seek_timeline(&mut self, x: f32) {
         let t = (x / PREVIEW_W * self.duration).clamp(0.0, self.duration);
         self.current_time = t;
+    }
+
+    /// Start dragging the playhead. Scrubbing uses fast, cached stills.
+    pub(crate) fn begin_scrub(&mut self, x: f32, cx: &mut Context<Self>) {
+        if self.video_path.is_none() {
+            return;
+        }
+        self.scrubbing = true;
+        if self.engine.is_playing() {
+            self.engine.pause();
+        }
+        self.engine.set_scrubbing(true);
+        self.scrub_to(x, cx);
+    }
+
+    pub(crate) fn scrub_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        if !self.scrubbing {
+            return;
+        }
+        self.seek_timeline(x - TIMELINE_INSET);
+        self.engine.seek(self.current_time);
+        self.ensure_frame_poller(cx);
+    }
+
+    /// Release the playhead and settle on the full-quality frame.
+    pub(crate) fn end_scrub(&mut self, cx: &mut Context<Self>) {
+        if !self.scrubbing {
+            return;
+        }
+        self.scrubbing = false;
+        self.engine.set_scrubbing(false);
+        self.request_frame(self.current_time, cx);
     }
 
     /// Jump the playhead and refresh the preview frame (Crop tab only, so

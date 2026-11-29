@@ -26,6 +26,7 @@ pub(crate) struct CropPreview {
     pub(crate) export: Arc<Mutex<ExportState>>,
     pub(crate) drag_mode: DragMode,
     pub(crate) drag_last: Option<(f32, f32)>,
+    pub(crate) scrubbing: bool,
     pub(crate) concat_files: Vec<PathBuf>,
     pub(crate) concat_durations: Vec<f32>,
     pub(crate) concat_selected: usize,
@@ -86,6 +87,7 @@ impl CropPreview {
             export: Arc::new(Mutex::new(ExportState::default())),
             drag_mode: DragMode::None,
             drag_last: None,
+            scrubbing: false,
             concat_files: Vec::new(),
             concat_durations: Vec::new(),
             concat_selected: 0,
@@ -160,7 +162,10 @@ impl gpui::Render for CropPreview {
             .bg(rgb(BG))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 let (mx, my) = (f32::from(event.position.x), f32::from(event.position.y));
-                if this.drag_mode != DragMode::None {
+                if this.scrubbing {
+                    this.scrub_to(mx, cx);
+                    cx.notify();
+                } else if this.drag_mode != DragMode::None {
                     this.apply_drag(mx, my);
                     cx.notify();
                 }
@@ -170,6 +175,9 @@ impl gpui::Render for CropPreview {
                 cx.listener(|this, _event, _window, cx| {
                     this.drag_mode = DragMode::None;
                     this.drag_last = None;
+                    if this.scrubbing {
+                        this.end_scrub(cx);
+                    }
                     cx.notify();
                 }),
             )

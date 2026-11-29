@@ -16,6 +16,17 @@ const STREAM_EPSILON: f32 = 0.5 / STREAM_FPS;
 /// are dropped so a slow decoder cannot grow memory without limit.
 const MAX_AHEAD: usize = 8;
 
+/// Still frames are cached at 100 ms resolution; scrubbing repeatedly over the
+/// same moment should not decode it again.
+const CACHE_TIME_STEP: f32 = 0.1;
+const CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewQuality {
+    Full,
+    Fast,
+}
+
 /// A decoded preview frame in BGRA byte order, ready for the UI to upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawFrame {
@@ -29,6 +40,7 @@ pub(crate) struct FrameRequest {
     pub(crate) seq: u64,
     pub(crate) path: String,
     pub(crate) time: f32,
+    pub(crate) quality: PreviewQuality,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +95,14 @@ impl Clock for RealClock {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CacheKey {
+    path: String,
+    crop: Option<(i32, i32, i32, i32)>,
+    quality: PreviewQuality,
+    time_step: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewState {
     Empty,
@@ -124,6 +144,13 @@ pub(crate) struct PreviewEngine {
     last_frame_time: Option<f32>,
     hold_position: bool,
     cropped_frame: bool,
+    quality: PreviewQuality,
+    scrubbing: bool,
+    cache: VecDeque<(CacheKey, Arc<RawFrame>)>,
+    cache_bytes: usize,
+    cache_budget: usize,
+    cache_delivery: Option<Arc<RawFrame>>,
+    still_key: Option<CacheKey>,
     seq: u64,
     applied_seq: u64,
     pending: bool,
@@ -134,6 +161,14 @@ pub(crate) struct PreviewEngine {
 
 impl PreviewEngine {
     pub(crate) fn new(clock: Box<dyn Clock>, source: Box<dyn FrameSource>) -> Self {
+        Self::with_budget(clock, source, CACHE_BUDGET_BYTES)
+    }
+
+    fn with_budget(
+        clock: Box<dyn Clock>,
+        source: Box<dyn FrameSource>,
+        cache_budget: usize,
+    ) -> Self {
         Self {
             clock,
             source,
@@ -149,6 +184,13 @@ impl PreviewEngine {
             last_frame_time: None,
             hold_position: false,
             cropped_frame: false,
+            quality: PreviewQuality::Full,
+            scrubbing: false,
+            cache: VecDeque::new(),
+            cache_bytes: 0,
+            cache_budget,
+            cache_delivery: None,
+            still_key: None,
             seq: 0,
             applied_seq: 0,
             pending: false,
@@ -158,8 +200,18 @@ impl PreviewEngine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_cache_budget(
+        clock: Box<dyn Clock>,
+        source: Box<dyn FrameSource>,
+        cache_budget: usize,
+    ) -> Self {
+        Self::with_budget(clock, source, cache_budget)
+    }
+
     pub(crate) fn load(&mut self, path: &str) {
         self.playing = false;
+        self.clear_cache();
         self.source.stop_stream();
         self.path = Some(path.to_string());
         self.position = 0.0;
@@ -187,7 +239,78 @@ impl PreviewEngine {
         if self.playing {
             self.pause();
         }
+        if self.crop != Some(crop) {
+            self.clear_cache();
+        }
         self.crop = Some(crop);
+    }
+
+    pub(crate) fn set_scrubbing(&mut self, scrubbing: bool) {
+        self.scrubbing = scrubbing;
+    }
+
+    pub(crate) fn set_preview_quality(&mut self, quality: PreviewQuality) {
+        if self.quality != quality {
+            self.quality = quality;
+            self.clear_cache();
+        }
+    }
+
+    fn request_quality(&self) -> PreviewQuality {
+        if self.scrubbing {
+            PreviewQuality::Fast
+        } else {
+            self.quality
+        }
+    }
+
+    fn cache_key(&self, time: f32, quality: PreviewQuality) -> CacheKey {
+        CacheKey {
+            path: self.path.clone().unwrap_or_default(),
+            crop: self.crop.map(|crop| {
+                (
+                    crop.x.round() as i32,
+                    crop.y.round() as i32,
+                    crop.w.round() as i32,
+                    crop.h.round() as i32,
+                )
+            }),
+            quality,
+            time_step: (time.max(0.0) / CACHE_TIME_STEP).round() as i64,
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.cache_bytes = 0;
+        self.cache_delivery = None;
+    }
+
+    fn cache_take(&mut self, key: &CacheKey) -> Option<Arc<RawFrame>> {
+        let index = self.cache.iter().position(|(cached, _)| cached == key)?;
+        let (key, frame) = self.cache.remove(index)?;
+        self.cache.push_back((key, frame.clone()));
+        Some(frame)
+    }
+
+    fn cache_put(&mut self, key: CacheKey, frame: Arc<RawFrame>) {
+        let bytes = frame.bgra.len();
+        if bytes > self.cache_budget {
+            return;
+        }
+        if let Some(index) = self.cache.iter().position(|(cached, _)| cached == &key) {
+            if let Some((_, old)) = self.cache.remove(index) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bgra.len());
+            }
+        }
+        self.cache_bytes += bytes;
+        self.cache.push_back((key, frame));
+        while self.cache_bytes > self.cache_budget {
+            let Some((_, old)) = self.cache.pop_front() else {
+                break;
+            };
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.bgra.len());
+        }
     }
 
     pub(crate) fn play(&mut self) {
@@ -200,6 +323,7 @@ impl PreviewEngine {
         self.playing = true;
         self.play_from = self.position;
         self.play_started_at = self.clock.now();
+        self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
         self.hold_position = false;
@@ -225,6 +349,7 @@ impl PreviewEngine {
         }
         self.playing = false;
         self.source.stop_stream();
+        self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
         self.hold_position = false;
@@ -247,6 +372,7 @@ impl PreviewEngine {
         self.ahead.clear();
         self.last_frame_time = None;
         self.hold_position = false;
+        self.cache_delivery = None;
         if self.playing {
             if self.position >= self.range_end {
                 self.position = self.range_end;
@@ -266,7 +392,23 @@ impl PreviewEngine {
             };
         } else {
             self.source.stop_stream();
-            self.issue_request();
+            let key = self.cache_key(self.position, self.request_quality());
+            if let Some(frame) = self.cache_take(&key) {
+                // Invalidate any decode that was already in flight.
+                if self.pending {
+                    self.seq += 1;
+                }
+                self.pending = false;
+                self.requested_at = None;
+                self.applied_seq = self.seq;
+                self.frame = Some(frame.clone());
+                self.last_frame_time = Some(self.position);
+                self.cropped_frame = false;
+                self.state = PreviewState::Ready;
+                self.cache_delivery = Some(frame);
+            } else {
+                self.issue_request();
+            }
         }
     }
 
@@ -281,6 +423,7 @@ impl PreviewEngine {
             return;
         }
         self.hold_position = false;
+        self.cache_delivery = None;
         self.issue_request();
     }
 
@@ -311,6 +454,7 @@ impl PreviewEngine {
     fn finish_playback(&mut self) {
         self.playing = false;
         self.source.stop_stream();
+        self.cache_delivery = None;
         self.ahead.clear();
         self.last_frame_time = None;
         // The last frame of a file is often slightly before its duration, so
@@ -334,10 +478,13 @@ impl PreviewEngine {
         self.pending = true;
         self.requested_at = Some(self.clock.now());
         self.state = PreviewState::Loading;
+        let quality = self.request_quality();
+        self.still_key = Some(self.cache_key(time, quality));
         self.source.request_still(FrameRequest {
             seq: self.seq,
             path,
             time,
+            quality,
         });
     }
 
@@ -351,6 +498,9 @@ impl PreviewEngine {
             }
         }
         let mut delivered = self.drain_results(&mut dropped);
+        if delivered.is_none() {
+            delivered = self.cache_delivery.take();
+        }
         if self.playing {
             if let Some(frame) = self.take_ready_frame(&mut dropped) {
                 delivered = Some(frame);
@@ -430,6 +580,9 @@ impl PreviewEngine {
                 self.last_frame_time = Some(result.time);
                 self.frame = Some(frame.clone());
                 self.state = PreviewState::Ready;
+                if let Some(key) = self.still_key.clone() {
+                    self.cache_put(key, frame.clone());
+                }
                 delivered = Some(frame);
             }
         }
@@ -542,13 +695,24 @@ mod tests {
         Arc<Mutex<ScriptedState>>,
         Arc<Mutex<Duration>>,
     ) {
+        engine_with_budget(CACHE_BUDGET_BYTES)
+    }
+
+    fn engine_with_budget(
+        cache_budget: usize,
+    ) -> (
+        PreviewEngine,
+        Arc<Mutex<ScriptedState>>,
+        Arc<Mutex<Duration>>,
+    ) {
         let script = Arc::new(Mutex::new(ScriptedState::default()));
         let now = Arc::new(Mutex::new(Duration::ZERO));
-        let engine = PreviewEngine::new(
+        let engine = PreviewEngine::with_cache_budget(
             Box::new(ManualClock { now: now.clone() }),
             Box::new(ScriptedSource {
                 shared: script.clone(),
             }),
+            cache_budget,
         );
         (engine, script, now)
     }
@@ -625,6 +789,7 @@ mod tests {
                 seq: 1,
                 path: "match.mp4".into(),
                 time: 0.0,
+                quality: PreviewQuality::Full,
             }
         );
         assert_eq!(engine.state(), &PreviewState::Loading);
@@ -1014,5 +1179,149 @@ mod tests {
 
         assert!(!engine.is_playing());
         assert!(streams(&script).is_empty());
+    }
+
+    // ---- scrubbing cache -----------------------------------------------
+
+    #[test]
+    fn repeated_seek_reuses_the_cached_frame() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.seek(2.0);
+        push(&script, frame_result(2, 2.0, 5));
+        assert_eq!(tag(&engine.tick()), Some(5));
+        assert_eq!(requests(&script).len(), 2);
+
+        engine.seek(2.04);
+
+        assert_eq!(requests(&script).len(), 2);
+        let update = engine.tick();
+        assert_eq!(tag(&update), Some(5));
+        approx(update.position, 2.04);
+    }
+
+    #[test]
+    fn fast_scrub_frames_do_not_replace_full_quality_cache_entries() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.seek(2.0);
+        push(&script, frame_result(2, 2.0, 5));
+        assert_eq!(tag(&engine.tick()), Some(5));
+
+        engine.set_scrubbing(true);
+        engine.seek(2.0);
+        assert_eq!(
+            requests(&script).last().unwrap().quality,
+            PreviewQuality::Fast
+        );
+        push(&script, frame_result(3, 2.0, 9));
+        assert_eq!(tag(&engine.tick()), Some(9));
+
+        engine.set_scrubbing(false);
+        engine.seek(2.0);
+
+        assert_eq!(requests(&script).len(), 3);
+        let update = engine.tick();
+        assert_eq!(tag(&update), Some(5));
+    }
+
+    #[test]
+    fn cache_evicts_the_least_recently_used_frame() {
+        // A 1x1 BGRA frame is four bytes, so a four-byte cache holds one.
+        let (mut engine, script, _now) = engine_with_budget(4);
+        engine.load("match.mp4");
+
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+        engine.seek(1.0);
+        assert_eq!(requests(&script).len(), 2);
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.seek(2.0);
+        assert_eq!(requests(&script).len(), 3);
+        push(&script, frame_result(3, 2.0, 2));
+        assert_eq!(tag(&engine.tick()), Some(2));
+
+        engine.seek(1.0);
+        assert_eq!(requests(&script).len(), 4);
+        push(&script, frame_result(4, 1.0, 3));
+        assert_eq!(tag(&engine.tick()), Some(3));
+    }
+
+    #[test]
+    fn changing_crop_and_returning_to_the_old_crop_clears_the_cache() {
+        let (mut engine, script, _now) = engine();
+        let crop_a = CropRect {
+            x: 0.0,
+            y: 0.0,
+            w: 640.0,
+            h: 360.0,
+        };
+        let crop_b = CropRect {
+            x: 10.0,
+            y: 0.0,
+            w: 640.0,
+            h: 360.0,
+        };
+        engine.load("match.mp4");
+        engine.set_crop(crop_a);
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.set_crop(crop_b);
+        engine.set_crop(crop_a);
+        engine.seek(1.0);
+
+        assert_eq!(requests(&script).len(), 3);
+    }
+
+    #[test]
+    fn reloading_the_same_source_clears_the_cache() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.load("match.mp4");
+        engine.seek(1.0);
+
+        assert_eq!(requests(&script).len(), 4);
+    }
+
+    #[test]
+    fn changing_preview_quality_clears_the_cache() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.seek(1.0);
+        push(&script, frame_result(2, 1.0, 1));
+        assert_eq!(tag(&engine.tick()), Some(1));
+
+        engine.set_preview_quality(PreviewQuality::Fast);
+        engine.set_preview_quality(PreviewQuality::Full);
+        engine.seek(1.0);
+
+        assert_eq!(requests(&script).len(), 3);
+    }
+
+    #[test]
+    fn scrubbing_requests_fast_frames_and_release_requests_full_frames() {
+        let (mut engine, script, _now) = engine();
+        engine.load("match.mp4");
+        engine.set_scrubbing(true);
+        engine.seek(2.0);
+        assert_eq!(
+            requests(&script).last().unwrap().quality,
+            PreviewQuality::Fast
+        );
+
+        engine.set_scrubbing(false);
+        engine.seek(2.0);
+        assert_eq!(
+            requests(&script).last().unwrap().quality,
+            PreviewQuality::Full
+        );
     }
 }

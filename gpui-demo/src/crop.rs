@@ -1,4 +1,4 @@
-use gpui::{div, img, prelude::*, px, rgb, AnyElement, ClickEvent, Context, MouseButton};
+use gpui::{div, img, prelude::*, px, rgb, AnyElement, Context, MouseButton};
 use rfd::FileDialog;
 
 use crate::app::CropPreview;
@@ -171,6 +171,7 @@ impl CropPreview {
                 div()
                     .flex()
                     .justify_between()
+                    .w(px(PREVIEW_W))
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child(format_time(0.0))
@@ -184,18 +185,19 @@ impl CropPreview {
                     .id("timeline")
                     .relative()
                     .h(px(44.0))
-                    .w_full()
+                    .w(px(PREVIEW_W))
                     .bg(rgb(0x0b0d10))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .rounded_sm()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
-                        let x = f32::from(event.position().x) - 20.0;
-                        this.seek_timeline(x);
-                        this.request_frame(this.current_time, cx);
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_scrub(f32::from(event.position.x), cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .absolute()
