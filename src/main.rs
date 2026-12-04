@@ -11,6 +11,7 @@ mod media;
 mod model;
 mod preview;
 mod proxy;
+mod upload;
 mod utils;
 mod widgets;
 
@@ -59,6 +60,14 @@ fn main() {
         let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         cx.observe_keystrokes(move |event, _window, cx| {
             let _ = view.update(cx, |this, cx| {
+                // The upload screen owns the keyboard while it is open: text
+                // fields must not trigger global shortcuts, and Esc closes it.
+                if this.show_upload {
+                    if this.handle_upload_keystroke(&event.keystroke) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 // A focused score/matchday field owns the keyboard until it is
                 // dismissed, so digits never reach the global shortcuts.
                 if this.cover_edit_field.is_some() {
