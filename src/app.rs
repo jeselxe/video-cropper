@@ -81,7 +81,7 @@ impl CropPreview {
         cover_backgrounds: Vec<String>,
         cover_date: String,
     ) -> Self {
-        Self {
+        let mut app = Self {
             active_tool: Tool::Crop,
             video_path: None,
             video_w: 0.0,
@@ -153,7 +153,11 @@ impl CropPreview {
             youtube_auth: None,
             youtube: crate::youtube::shared_auth(),
             show_shortcuts: false,
-        }
+        };
+        // An upload that was still moving when the app quit comes back as a
+        // resumable session, so Concat offers Resume instead of a second upload.
+        app.restore_upload_session();
+        app
     }
 }
 
@@ -307,6 +311,13 @@ impl gpui::Render for CropPreview {
                     } else if let crate::preview::PreviewState::Error(message) = self.engine.state()
                     {
                         format!("Preview error: {message}")
+                    } else if let Some(hint) = self
+                        .upload
+                        .as_ref()
+                        .filter(|upload| upload.can_resume())
+                        .map(crate::upload::UploadState::resume_hint)
+                    {
+                        hint
                     } else {
                         crate::keys::hint(self.active_tool).to_string()
                     }),

@@ -223,16 +223,6 @@ pub(crate) struct FileBody {
 }
 
 impl FileBody {
-    /// The whole file from byte zero — ticket 03's only shape.
-    pub(crate) fn whole(path: &Path, len: u64, cancel: &CancelFlag) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            offset: 0,
-            len,
-            cancel: Some(cancel.clone()),
-        }
-    }
-
     /// Total size of the video, needed for `Content-Range`'s `/<total>`.
     pub(crate) fn total(&self) -> u64 {
         self.offset + self.len
@@ -790,6 +780,10 @@ pub(crate) enum YoutubeError {
         message: String,
         reason: Option<String>,
     },
+    /// The channel behind the token is not allowed to upload at all (no
+    /// verified channel, or long uploads disabled). A channel problem, not a
+    /// file or network one, so the screen can say which.
+    Channel(String),
     /// The Keychain refused to read or write the refresh token.
     Keychain(String),
     /// The editor cancelled the transfer. Not a failure, so the screen says so
@@ -804,7 +798,8 @@ impl YoutubeError {
             YoutubeError::Config(message)
             | YoutubeError::Network(message)
             | YoutubeError::Auth(message)
-            | YoutubeError::Keychain(message) => message.clone(),
+            | YoutubeError::Keychain(message)
+            | YoutubeError::Channel(message) => message.clone(),
             YoutubeError::Cancelled => {
                 "The upload was cancelled. The file is still on disk.".into()
             }
@@ -1131,10 +1126,35 @@ pub(crate) fn parse_tokens(response: &HttpResponse) -> Result<Tokens, YoutubeErr
 // The channel behind the token
 // ---------------------------------------------------------------------------
 
-/// `channels.list?mine=true` for the signed-in account. `part=snippet` is the
-/// cheapest call that carries the display name.
+/// `channels.list?mine=true` for the signed-in account. `part=snippet,status`
+/// is still one unit and answers both questions the screen asks: who are we
+/// connected as, and may this channel upload long videos at all.
 pub(crate) fn channel_url() -> String {
-    format!("{API_BASE}/channels?part=snippet&mine=true")
+    format!("{API_BASE}/channels?part=snippet,status&mine=true")
+}
+
+/// Whether the channel may upload at all. `status.longUploadStatus` is
+/// `allowed`, `eligible` or `denied`; an absent field predates the flag and is
+/// not a rejection, so only an explicit `denied` blocks the transfer.
+pub(crate) fn channel_can_upload(json: &serde_json::Value) -> bool {
+    match json
+        .pointer("/items/0/status/longUploadStatus")
+        .and_then(|value| value.as_str())
+    {
+        Some(status) => !status.trim().eq_ignore_ascii_case("denied"),
+        None => true,
+    }
+}
+
+/// The channel-level refusal, in the editor's language: no status code, and a
+/// recovery that happens in Studio rather than in this app.
+pub(crate) fn channel_not_eligible() -> YoutubeError {
+    YoutubeError::Channel(
+        "This YouTube channel cannot take uploads: YouTube reports long uploads as \
+         denied for it (an unverified channel, or uploads turned off). Check the \
+         channel in YouTube Studio, then try again."
+            .into(),
+    )
 }
 
 /// Display name of the first (and for a personal account only) channel.
@@ -1313,6 +1333,19 @@ impl<H: HttpTransport, S: TokenStore> AuthSession<H, S> {
     pub(crate) fn channel_name(&mut self) -> Result<String, YoutubeError> {
         let json = self.get_json(&channel_url())?;
         channel_title(&json)
+    }
+
+    /// Gate the transfer on the channel being able to upload at all, so a
+    /// refusal reads as a channel problem before a single byte moves.
+    pub(crate) fn check_channel_can_upload(&mut self) -> Result<(), YoutubeError> {
+        let json = self.get_json(&channel_url())?;
+        // No channel, no upload: `channel_title` already has copy for that.
+        channel_title(&json)?;
+        if channel_can_upload(&json) {
+            Ok(())
+        } else {
+            Err(channel_not_eligible())
+        }
     }
 
     /// Second half of sign-in: trade the authorization code for tokens, persist
@@ -1633,6 +1666,10 @@ pub(crate) enum UploadEvent {
     Session(String),
     /// Bytes have left the process; emitted at most every 100 ms.
     Progress { sent: u64, total: u64 },
+    /// The recorded session had expired (`404`), so a fresh one was created and
+    /// the transfer began again at byte zero. Reported once, so the screen can
+    /// say why the bar went back to zero.
+    Restarted,
 }
 
 /// What a completed transfer yields: the id YouTube mints at `201 Created`,
@@ -1713,6 +1750,45 @@ pub(crate) fn resume_offset(response: &HttpResponse) -> Option<u64> {
     last.trim().parse::<u64>().ok().map(|last| last + 1)
 }
 
+/// YouTube's ceiling for one upload: 256 GiB. Checked before the transfer so a
+/// hopeless export says so in a second instead of after an hour.
+pub(crate) const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
+/// The empty `PUT` that asks an existing session where it stands. The
+/// `bytes */<total>` wildcard means "I am sending nothing, tell me what you
+/// already have" ([resumable upload protocol](https://developers.google.com/youtube/data/guides/using_resumable_upload_protocol)).
+pub(crate) fn probe_request(session_uri: &str, total: u64) -> HttpRequest {
+    HttpRequest::without_body("PUT", session_uri)
+        .with_header("Content-Length", "0")
+        .with_header("Content-Range", &format!("bytes */{total}"))
+}
+
+/// What the probe said about a transfer this app recorded but never finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// The session is alive; `offset` is the next byte to send (`0` when the
+    /// server sent no `Range`, meaning it kept nothing).
+    Resume { offset: u64 },
+    /// `404`: the session is gone, so the transfer has to start over.
+    Expired,
+    /// `2xx`: every byte arrived before the app quit; the video already exists.
+    Complete { video_id: String },
+}
+
+/// Read the probe's answer: `308` resumes, `404` restarts, `2xx` means done.
+pub(crate) fn probe_outcome(response: &HttpResponse) -> Result<ProbeOutcome, YoutubeError> {
+    match response.status {
+        308 => Ok(ProbeOutcome::Resume {
+            offset: resume_offset(response).unwrap_or(0),
+        }),
+        404 => Ok(ProbeOutcome::Expired),
+        status if (200..300).contains(&status) => Ok(ProbeOutcome::Complete {
+            video_id: uploaded_video_id(response)?,
+        }),
+        _ => Err(api_error(response)),
+    }
+}
+
 /// The cached `Sports` id, if one was resolved on an earlier run.
 pub(crate) fn read_cached_category(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -1790,6 +1866,71 @@ pub(crate) fn upload_video<H: HttpTransport, S: TokenStore>(
     if is_cancelled(cancel) {
         return Err(YoutubeError::Cancelled);
     }
+    let total = file_total(path)?;
+
+    let initiation = session.send_authorized(init_upload_request(metadata, total))?;
+    if !initiation.is_success() {
+        return Err(api_error(&initiation));
+    }
+    let session_uri = session_uri(&initiation)?;
+    report(UploadEvent::Session(session_uri.clone()));
+
+    let response = send_from(session, &session_uri, path, 0, total, cancel, report)?;
+    finish_transfer(response, session_uri)
+}
+
+/// Continue a session a previous run recorded. The probe is an empty `PUT`:
+/// `308` says where to resume, `404` means the session expired (a fresh one is
+/// created and the file is sent from zero, with an event saying so), and `2xx`
+/// means the bytes all arrived before the app quit — the video id is then
+/// already in the reply, so the screen can go straight to finalizing.
+pub(crate) fn resume_upload<H: HttpTransport, S: TokenStore>(
+    session: &mut AuthSession<H, S>,
+    path: &Path,
+    metadata: &UploadMetadata,
+    session_uri: &str,
+    total: u64,
+    cancel: &CancelFlag,
+    report: &mut dyn FnMut(UploadEvent),
+) -> Result<UploadOutcome, YoutubeError> {
+    if is_cancelled(cancel) {
+        return Err(YoutubeError::Cancelled);
+    }
+    let total = total.max(file_total(path)?);
+    let probe = session.send_authorized(probe_request(session_uri, total))?;
+    match probe_outcome(&probe)? {
+        ProbeOutcome::Complete { video_id } => {
+            report(UploadEvent::Progress { sent: total, total });
+            Ok(UploadOutcome {
+                video_id,
+                session_uri: session_uri.to_string(),
+            })
+        }
+        ProbeOutcome::Expired => {
+            // The protocol forgot this session, so nothing of the transfer can
+            // be kept: a new session starts at byte zero.
+            report(UploadEvent::Restarted);
+            upload_video(session, path, metadata, cancel, report)
+        }
+        ProbeOutcome::Resume { offset } => {
+            if offset >= total {
+                return Err(YoutubeError::Network(
+                    "YouTube reported the whole file received but never finished the \
+                     upload, so there is no video id to finalize. Start the upload \
+                     again."
+                        .into(),
+                ));
+            }
+            report(UploadEvent::Session(session_uri.to_string()));
+            let response = send_from(session, session_uri, path, offset, total, cancel, report)?;
+            finish_transfer(response, session_uri.to_string())
+        }
+    }
+}
+
+/// Total size of the file about to travel; the empty file is refused here
+/// because a zero-byte PUT is not an upload.
+fn file_total(path: &Path) -> Result<u64, YoutubeError> {
     let total = std::fs::metadata(path)
         .map_err(|error| {
             YoutubeError::Network(format!(
@@ -1804,37 +1945,50 @@ pub(crate) fn upload_video<H: HttpTransport, S: TokenStore>(
             path.display()
         )));
     }
+    Ok(total)
+}
 
-    let initiation = session.send_authorized(init_upload_request(metadata, total))?;
-    if !initiation.is_success() {
-        return Err(api_error(&initiation));
-    }
-    let session_uri = session_uri(&initiation)?;
-    report(UploadEvent::Session(session_uri.clone()));
-
+/// The one place a `PUT` to a session is built, so a fresh transfer and a
+/// resumed one cannot disagree about `Content-Range`.
+fn send_from<H: HttpTransport, S: TokenStore>(
+    session: &mut AuthSession<H, S>,
+    session_uri: &str,
+    path: &Path,
+    offset: u64,
+    total: u64,
+    cancel: &CancelFlag,
+    report: &mut dyn FnMut(UploadEvent),
+) -> Result<HttpResponse, YoutubeError> {
     if is_cancelled(cancel) {
         return Err(YoutubeError::Cancelled);
     }
-
-    // One PUT of every byte. Chunked/multi-request transfers and their `308`
-    // resume handling belong to ticket 06; `Content-Range` is still sent
-    // because it is the documented shape of a resumable write.
-    let body = FileBody::whole(path, total, cancel);
-    let put = HttpRequest::without_body("PUT", session_uri.clone())
-        .with_header("Content-Length", &total.to_string())
+    let body = FileBody {
+        path: path.to_path_buf(),
+        offset,
+        len: total.saturating_sub(offset),
+        cancel: Some(cancel.clone()),
+    };
+    let put = HttpRequest::without_body("PUT", session_uri)
+        .with_header("Content-Length", &body.len.to_string())
         .with_header("Content-Type", VIDEO_MIME)
         .with_header(
             "Content-Range",
             &format!("bytes {}-{}/{total}", body.offset, body.total() - 1),
         );
-    let response = {
-        let mut on_bytes = |sent: u64| report(UploadEvent::Progress { sent, total });
-        session.send_authorized_file(put, &body, &mut on_bytes)?
+    let mut on_bytes = |sent: u64| {
+        report(UploadEvent::Progress {
+            sent: offset + sent,
+            total,
+        })
     };
+    session.send_authorized_file(put, &body, &mut on_bytes)
+}
 
-    if is_cancelled(cancel) {
-        return Err(YoutubeError::Cancelled);
-    }
+/// Turn the last `PUT` of a transfer into the id YouTube minted.
+fn finish_transfer(
+    response: HttpResponse,
+    session_uri: String,
+) -> Result<UploadOutcome, YoutubeError> {
     if !response.is_success() {
         return Err(api_error(&response));
     }
@@ -2877,7 +3031,9 @@ mod tests {
         assert!(call
             .url
             .starts_with("https://www.googleapis.com/youtube/v3/channels?"));
-        assert_eq!(param(call, "part").as_deref(), Some("snippet"));
+        // Ticket 06 added `status` to the same one-unit call: it carries
+        // `longUploadStatus`, which decides whether the channel may upload.
+        assert_eq!(param(call, "part").as_deref(), Some("snippet,status"));
         assert_eq!(param(call, "mine").as_deref(), Some("true"));
         assert_eq!(call.header("Authorization"), Some("Bearer ya29.access"));
     }
@@ -3147,6 +3303,222 @@ mod tests {
         // The local file is untouched: cancelling never deletes anything.
         assert!(path.exists());
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- resume, expiry and the channel gate (ticket 06) -----------------
+
+    fn partial_reply(last_byte: u64) -> HttpResponse {
+        HttpResponse {
+            status: 308,
+            headers: vec![("Range".into(), format!("bytes=0-{last_byte}"))],
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_probe_is_an_empty_put_with_a_wildcard_content_range() {
+        let request = probe_request("https://upload.example/session/abc", 4096);
+        assert_eq!(request.method, "PUT");
+        assert!(request.body.is_empty());
+        assert_eq!(request.header("Content-Length"), Some("0"));
+        assert_eq!(request.header("Content-Range"), Some("bytes */4096"));
+    }
+
+    #[test]
+    fn a_probe_answers_resume_expired_or_complete() {
+        assert_eq!(
+            probe_outcome(&partial_reply(1023)).unwrap(),
+            ProbeOutcome::Resume { offset: 1024 }
+        );
+        // No `Range` header: the server kept nothing, so resume from zero.
+        assert_eq!(
+            probe_outcome(&response(308, "")).unwrap(),
+            ProbeOutcome::Resume { offset: 0 }
+        );
+        assert_eq!(
+            probe_outcome(&response(404, "")).unwrap(),
+            ProbeOutcome::Expired
+        );
+        // A `2xx` to the probe means the transfer already finished.
+        assert_eq!(
+            probe_outcome(&created_reply(r#"{"id":"vid-1"}"#)).unwrap(),
+            ProbeOutcome::Complete {
+                video_id: "vid-1".into()
+            }
+        );
+        assert!(probe_outcome(&response(500, r#"{"error":{"message":"boom"}}"#)).is_err());
+    }
+
+    #[test]
+    fn a_resume_sends_the_remainder_from_the_byte_the_probe_named() {
+        let path = video_file("resume", 4096);
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            partial_reply(1023),
+            created_reply(r#"{"id":"vid-1"}"#),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+        let mut events = Vec::new();
+
+        let outcome = resume_upload(
+            &mut session,
+            &path,
+            &metadata(),
+            "https://upload.example/session/abc",
+            4096,
+            &cancel,
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.video_id, "vid-1");
+        assert_eq!(outcome.session_uri, "https://upload.example/session/abc");
+        assert_eq!(
+            events,
+            vec![
+                UploadEvent::Session("https://upload.example/session/abc".into()),
+                UploadEvent::Progress {
+                    sent: 1024,
+                    total: 4096
+                },
+                UploadEvent::Progress {
+                    sent: 4096,
+                    total: 4096
+                },
+            ]
+        );
+
+        let sent = session.http.sent();
+        assert_eq!(sent[1].method, "PUT");
+        assert_eq!(sent[1].header("Content-Range"), Some("bytes */4096"));
+        let put = &sent[2];
+        assert_eq!(put.url, "https://upload.example/session/abc");
+        assert_eq!(put.header("Content-Range"), Some("bytes 1024-4095/4096"));
+        assert_eq!(put.header("Content-Length"), Some("3072"));
+
+        let files = session.http.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].offset, 1024);
+        assert_eq!(files[0].len, 3072);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_expired_session_starts_a_new_one_from_zero_and_says_so() {
+        let path = video_file("expired", 4096);
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(404, ""),
+            session_reply("https://upload.example/session/new"),
+            created_reply(r#"{"id":"vid-2"}"#),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+        let mut events = Vec::new();
+
+        let outcome = resume_upload(
+            &mut session,
+            &path,
+            &metadata(),
+            "https://upload.example/session/old",
+            4096,
+            &cancel,
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.video_id, "vid-2");
+        assert_eq!(outcome.session_uri, "https://upload.example/session/new");
+        // The screen is told why the bar went back to zero.
+        assert_eq!(events.first(), Some(&UploadEvent::Restarted));
+        assert_eq!(
+            events[1],
+            UploadEvent::Session("https://upload.example/session/new".into())
+        );
+
+        let files = session.http.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].offset, 0);
+        assert_eq!(files[0].len, 4096);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_probe_that_answers_2xx_needs_no_bytes_at_all() {
+        let path = video_file("already-up", 4096);
+        let http = FakeHttp::new(vec![token_reply(), created_reply(r#"{"id":"vid-9"}"#)]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+        let mut events = Vec::new();
+
+        let outcome = resume_upload(
+            &mut session,
+            &path,
+            &metadata(),
+            "https://upload.example/session/abc",
+            4096,
+            &cancel,
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.video_id, "vid-9");
+        assert!(session.http.files().is_empty());
+        assert_eq!(
+            events,
+            vec![UploadEvent::Progress {
+                sent: 4096,
+                total: 4096
+            }]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_channel_that_is_denied_long_uploads_blocks_the_transfer() {
+        assert!(channel_can_upload(&serde_json::json!(
+            {"items": [{"status": {"longUploadStatus": "allowed"}}]}
+        )));
+        // A channel that predates the flag is not a refusal.
+        assert!(channel_can_upload(&serde_json::json!(
+            {"items": [{"snippet": {"title": "Club"}}]}
+        )));
+        assert!(!channel_can_upload(&serde_json::json!(
+            {"items": [{"status": {"longUploadStatus": "denied"}}]}
+        )));
+
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(
+                200,
+                r#"{"items":[{"snippet":{"title":"Club"},"status":{"longUploadStatus":"denied"}}]}"#,
+            ),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let error = session.check_channel_can_upload().unwrap_err();
+        assert!(matches!(error, YoutubeError::Channel(_)));
+        // No status code in the copy: this is a channel problem, not an HTTP one.
+        assert!(!error.message().contains("403"), "{error}");
+        assert!(error.message().contains("cannot take uploads"), "{error}");
+    }
+
+    #[test]
+    fn an_allowed_channel_costs_one_call_and_lets_the_upload_start() {
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(
+                200,
+                r#"{"items":[{"snippet":{"title":"Club"},"status":{"longUploadStatus":"allowed"}}]}"#,
+            ),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        assert_eq!(session.check_channel_can_upload(), Ok(()));
+        let sent = session.http.sent();
+        assert_eq!(
+            sent[1].url,
+            "https://www.googleapis.com/youtube/v3/channels?part=snippet,status&mine=true"
+        );
     }
 
     #[test]

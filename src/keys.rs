@@ -816,6 +816,8 @@ mod tests {
         assert_eq!(resolve(&with(cmd(), "3")), Some(Command::ToolCover));
         assert_eq!(resolve(&with(cmd(), "e")), Some(Command::Export));
         assert_eq!(resolve(&with(cmd(), "o")), Some(Command::AddFiles));
+        // Ticket 06: the upload screen's own shortcut, guarded by the sheet test.
+        assert_eq!(resolve(&with(cmd(), "u")), Some(Command::OpenUpload));
     }
 
     #[test]
