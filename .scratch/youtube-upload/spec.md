@@ -1,6 +1,6 @@
 # YouTube upload
 
-Status: ready-for-agent
+Status: done
 Type: feature
 
 ## Problem Statement
@@ -150,3 +150,7 @@ file path, and it survives an app restart mid-upload by resuming the same resuma
 `issues/01-output-handoff-and-upload-screen.md`, `issues/02-oauth-personal-mode.md`,
 `issues/03-resumable-transfer.md`, `issues/04-finalize-metadata-and-thumbnail.md`,
 `issues/05-playlist-picker.md`, `issues/06-resume-and-failure-states.md`.
+
+## Delivery
+
+All six tickets landed on `feat/youtube-upload` and were reviewed on the standards and spec axes; findings are fixed in the follow-up commits (`fix(upload)`, `refactor(youtube)`, `refactor(upload)`, `docs`). `cargo test`: 191 passing.
