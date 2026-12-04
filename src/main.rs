@@ -14,6 +14,7 @@ mod proxy;
 mod upload;
 mod utils;
 mod widgets;
+mod youtube;
 
 use gpui::{px, size, App, AppContext, Bounds, WindowBounds, WindowOptions};
 

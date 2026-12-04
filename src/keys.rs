@@ -732,7 +732,7 @@ impl CropPreview {
                 if self.active_tool != Tool::Concat || self.concat_output.is_none() {
                     return false;
                 }
-                self.open_upload();
+                self.open_upload(cx);
                 true
             }
 

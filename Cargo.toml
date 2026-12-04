@@ -13,6 +13,10 @@ serde_json = "1"
 chrono = "0.4"
 image = "0.25"
 cpal = "0.15"
+# One small blocking HTTP client for the YouTube Data API. Uploads and OAuth
+# both run on `bg` worker threads, so no async runtime is wanted here; `tls`
+# uses rustls with bundled roots, keeping the build free of system TLS deps.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Assembled by `cargo bundle` (cargo-bundle >= 0.12 schema); see
 # scripts/bundle-mac.sh. Zed does the same thing for Zed.app, but with one

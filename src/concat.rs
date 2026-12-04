@@ -520,7 +520,7 @@ impl CropPreview {
                                         .child("Upload to YouTube")
                                         .on_click(cx.listener(
                                             |this, _event: &ClickEvent, _window, cx| {
-                                                this.open_upload();
+                                                this.open_upload(cx);
                                                 cx.notify();
                                             },
                                         )),
