@@ -61,6 +61,11 @@ pub(crate) struct CropPreview {
     pub(crate) cover_edit_field: Option<u8>,
     pub(crate) show_upload: bool,
     pub(crate) upload_form: crate::upload::UploadForm,
+    /// Transfer state as the worker last published it; `None` until the first
+    /// Start (or cancel/failure) — the screen shows no transfer block then.
+    pub(crate) upload: Option<crate::upload::UploadState>,
+    /// Cooperative cancel for the running transfer. A fresh flag per attempt.
+    pub(crate) upload_cancel: crate::youtube::CancelFlag,
     /// YouTube connection as the upload screen last saw it; `None` until the
     /// first status check answers. Refreshed on open, never during a render.
     pub(crate) youtube_auth: Option<crate::youtube::AuthState>,
@@ -143,6 +148,8 @@ impl CropPreview {
             cover_edit_field: None,
             show_upload: false,
             upload_form: crate::upload::UploadForm::default(),
+            upload: None,
+            upload_cancel: crate::youtube::cancel_flag(),
             youtube_auth: None,
             youtube: crate::youtube::shared_auth(),
             show_shortcuts: false,
