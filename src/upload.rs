@@ -3,8 +3,10 @@ use std::path::Path;
 use gpui::{div, img, prelude::*, px, rgb, AnyElement, Context, MouseButton};
 
 use crate::app::CropPreview;
+use crate::bg;
 use crate::model::*;
 use crate::widgets;
+use crate::youtube::{self, AuthState};
 
 /// Which upload field owns the keyboard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,9 +146,9 @@ impl UploadForm {
 
 impl CropPreview {
     /// Open the upload screen for the finished concat, pre-filled from the
-    /// match details the Cover tab already holds. No network, no credentials:
-    /// this screen is local state until tickets 02-03 land.
-    pub(crate) fn open_upload(&mut self) {
+    /// match details the Cover tab already holds, and ask YouTube who we are
+    /// connected as. Nothing here touches the network on the UI thread.
+    pub(crate) fn open_upload(&mut self, cx: &mut Context<Self>) {
         if self.concat_output.is_none() {
             return;
         }
@@ -181,6 +183,84 @@ impl CropPreview {
         );
         self.upload_form.focus = None;
         self.show_upload = true;
+        self.refresh_youtube_status(cx);
+    }
+
+    /// One worker round-trip that answers "are we connected, and to which
+    /// channel?" from the Keychain plus `channels.list`. With no stored token
+    /// it never sends a request, so opening the screen stays offline-safe.
+    pub(crate) fn refresh_youtube_status(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.youtube_auth,
+            Some(AuthState::Connecting) | Some(AuthState::Connected { .. })
+        ) {
+            return;
+        }
+        let auth = self.youtube.clone();
+        bg::run(
+            cx,
+            move || {
+                let mut session = youtube::lock(&auth);
+                if !session.has_stored_token()? {
+                    return Ok(None);
+                }
+                session.channel_name().map(Some)
+            },
+            |this, result, _cx| {
+                this.youtube_auth = Some(match result {
+                    Ok(Some(channel)) => AuthState::Connected { channel },
+                    Ok(None) => AuthState::Disconnected,
+                    Err(error) => AuthState::Failed {
+                        message: error.message(),
+                    },
+                });
+            },
+        );
+    }
+
+    /// Run the whole OAuth flow on a worker thread: it blocks on the browser,
+    /// so the window keeps painting while the editor signs in.
+    pub(crate) fn youtube_sign_in(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.youtube_auth, Some(AuthState::Connecting)) {
+            return;
+        }
+        self.youtube_auth = Some(AuthState::Connecting);
+        let auth = self.youtube.clone();
+        bg::run(
+            cx,
+            move || {
+                let mut session = youtube::lock(&auth);
+                youtube::sign_in(&mut session, &youtube::open_url)
+            },
+            |this, result, _cx| {
+                this.youtube_auth = Some(match result {
+                    Ok(channel) => AuthState::Connected { channel },
+                    Err(error) => AuthState::Failed {
+                        message: error.message(),
+                    },
+                });
+            },
+        );
+        cx.notify();
+    }
+
+    /// Forget the token. The Keychain write happens off the UI thread; the
+    /// screen shows the signed-out rows immediately.
+    pub(crate) fn youtube_disconnect(&mut self, cx: &mut Context<Self>) {
+        let auth = self.youtube.clone();
+        self.youtube_auth = Some(AuthState::Disconnected);
+        bg::run(
+            cx,
+            move || youtube::lock(&auth).sign_out(),
+            |this, result, _cx| {
+                if let Err(error) = result {
+                    this.youtube_auth = Some(AuthState::Failed {
+                        message: error.message(),
+                    });
+                }
+            },
+        );
+        cx.notify();
     }
 
     pub(crate) fn close_upload(&mut self) {
@@ -205,6 +285,7 @@ impl CropPreview {
         let focus = self.upload_form.focus;
         let title = self.upload_form.title.clone();
         let description = self.upload_form.description.clone();
+        let auth_state = self.youtube_auth.clone();
 
         let mut card = div()
             .id("upload-card")
@@ -263,6 +344,8 @@ impl CropPreview {
                 ),
         );
 
+        card = card.child(auth_panel(auth_state.as_ref(), cx));
+
         card = card
             .child(text_field(
                 cx,
@@ -293,7 +376,7 @@ impl CropPreview {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Playlists load once the channel is connected."),
+                            .child("Playlists load once the upload steps land."),
                     ),
             );
 
@@ -313,9 +396,12 @@ impl CropPreview {
                     .text_color(rgb(0x5a616b))
                     .child("Start upload"),
             )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "Start upload stays disabled until the YouTube connection and transfer land.",
-            ));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Start upload stays disabled until the transfer lands."),
+            );
 
         div()
             .id("upload-backdrop")
@@ -335,6 +421,69 @@ impl CropPreview {
             .child(card)
             .into_any_element()
     }
+}
+
+/// Plain-language errors read in red, everything else in the muted grey.
+const ERROR_TEXT: u32 = 0xf87171;
+
+/// The YouTube connection row: sign in, waiting, connected, or the reason the
+/// last attempt failed. Sits inside the upload card, above the metadata fields.
+fn auth_panel(state: Option<&AuthState>, cx: &mut Context<CropPreview>) -> AnyElement {
+    let mut panel = widgets::panel()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(widgets::section_label("YouTube"));
+
+    match state {
+        None | Some(AuthState::Disconnected) => {
+            panel = panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Sign in with the Google account that owns the channel."),
+                )
+                .child(widgets::button_cx(
+                    cx,
+                    "Sign in to YouTube",
+                    "youtube-sign-in",
+                    |this, _event, cx| this.youtube_sign_in(cx),
+                ));
+        }
+        Some(AuthState::Connecting) => {
+            panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(
+                "Waiting for the browser — finish the Google sign-in there and this row updates.",
+            ));
+        }
+        Some(AuthState::Connected { channel }) => {
+            panel = panel
+                .child(widgets::stat_row("Channel", channel.clone()))
+                .child(widgets::button_cx(
+                    cx,
+                    "Disconnect",
+                    "youtube-disconnect",
+                    |this, _event, cx| this.youtube_disconnect(cx),
+                ));
+        }
+        Some(AuthState::Failed { message }) => {
+            panel = panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ERROR_TEXT))
+                        .child(message.clone()),
+                )
+                .child(widgets::button_cx(
+                    cx,
+                    "Try signing in again",
+                    "youtube-sign-in",
+                    |this, _event, cx| this.youtube_sign_in(cx),
+                ));
+        }
+    }
+
+    panel.into_any_element()
 }
 
 /// Cover JPEG currently on disk, shown as the upload thumbnail.

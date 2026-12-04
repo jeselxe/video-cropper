@@ -61,6 +61,12 @@ pub(crate) struct CropPreview {
     pub(crate) cover_edit_field: Option<u8>,
     pub(crate) show_upload: bool,
     pub(crate) upload_form: crate::upload::UploadForm,
+    /// YouTube connection as the upload screen last saw it; `None` until the
+    /// first status check answers. Refreshed on open, never during a render.
+    pub(crate) youtube_auth: Option<crate::youtube::AuthState>,
+    /// Access-token cache plus Keychain handle, shared with the worker threads
+    /// that talk to YouTube (tickets 02-06).
+    pub(crate) youtube: crate::youtube::SharedAuth,
     pub(crate) show_shortcuts: bool,
 }
 
@@ -137,6 +143,8 @@ impl CropPreview {
             cover_edit_field: None,
             show_upload: false,
             upload_form: crate::upload::UploadForm::default(),
+            youtube_auth: None,
+            youtube: crate::youtube::shared_auth(),
             show_shortcuts: false,
         }
     }
