@@ -47,12 +47,38 @@ const EXPIRY_MARGIN: u64 = 60;
 // ---------------------------------------------------------------------------
 
 /// One HTTP request, transport-independent so tests never open a socket.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct HttpRequest {
     pub(crate) method: String,
     pub(crate) url: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
+}
+
+/// Requests carry `Authorization: Bearer …` once they are sent, and a derived
+/// `Debug` would print the token into any log line or panic message. Same rule
+/// as [`Credentials`]: the shape is useful, the secret is not.
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if name.eq_ignore_ascii_case("Authorization") {
+                    "<redacted>"
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), value)
+            })
+            .collect::<Vec<_>>();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpRequest {
@@ -641,22 +667,34 @@ impl Pkce {
     }
 }
 
-/// The URL the browser is opened at. `access_type=offline` and
-/// `prompt=consent` are always sent: this app caches a refresh token, and
-/// without both Google only returns one on the very first consent.
-pub(crate) fn consent_url(client_id: &str, redirect_uri: &str, pkce: &Pkce, state: &str) -> String {
-    let params = [
+/// The URL the browser is opened at.
+///
+/// `access_type=offline` is always sent, but `prompt=consent` only when there is
+/// no refresh token in the Keychain yet (ticket 02): forcing the consent screen
+/// on every sign-in makes the editor click through it for nothing. Without a
+/// first consent Google returns no refresh token at all, which is why the first
+/// sign-in asks for one.
+pub(crate) fn consent_url(
+    client_id: &str,
+    redirect_uri: &str,
+    pkce: &Pkce,
+    state: &str,
+    needs_refresh_token: bool,
+) -> String {
+    let mut params = vec![
         ("client_id".to_string(), client_id.to_string()),
         ("redirect_uri".to_string(), redirect_uri.to_string()),
         ("response_type".to_string(), "code".to_string()),
         ("scope".to_string(), SCOPE.to_string()),
         ("access_type".to_string(), "offline".to_string()),
-        ("prompt".to_string(), "consent".to_string()),
         ("include_granted_scopes".to_string(), "true".to_string()),
         ("code_challenge".to_string(), pkce.challenge().to_string()),
         ("code_challenge_method".to_string(), "S256".to_string()),
         ("state".to_string(), state.to_string()),
     ];
+    if needs_refresh_token {
+        params.push(("prompt".to_string(), "consent".to_string()));
+    }
     format!("{AUTH_ENDPOINT}?{}", form_body(&params))
 }
 
@@ -687,26 +725,24 @@ impl fmt::Debug for Credentials {
 /// The app never creates this file. Accepted shapes are Google's downloaded
 /// `client_secret_*.json` (`{"installed": {"client_id": …, "client_secret": …}}`)
 /// and the flat form (`{"client_id": …, "client_secret": …}`).
-pub(crate) fn config_path() -> PathBuf {
-    support_dir().join(CONFIG_FILE)
+pub(crate) fn config_path() -> Option<PathBuf> {
+    support_dir().map(|dir| dir.join(CONFIG_FILE))
 }
 
 /// `~/Library/Application Support/Video Cropper` — the one writable home on
-/// macOS for state that is not a credential (the OAuth client, the category
-/// cache).
-pub(crate) fn support_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join("Library")
-        .join("Application Support")
-        .join("Video Cropper")
+/// macOS for state that is not a credential (the OAuth client, the caches, the
+/// upload record). [`crate::utils::support_dir`] is the one place that path is
+/// built; `None` means there is no `HOME` to build it from, so nothing is
+/// cached rather than written to a relative path.
+pub(crate) fn support_dir() -> Option<PathBuf> {
+    crate::utils::support_dir()
 }
 
 /// Human-readable location used in error copy: the editor has to be able to
-/// find the file without reading source.
+/// find the file without reading source. It is the literal documented path, so
+/// the sentence reads the same whatever `HOME` happens to be.
 pub(crate) fn config_hint() -> String {
-    config_path().display().to_string()
+    format!("~/Library/Application Support/Video Cropper/{CONFIG_FILE}")
 }
 
 /// Parse the client file, accepting both shapes above.
@@ -749,7 +785,14 @@ pub(crate) fn parse_credentials(text: &str) -> Result<Credentials, YoutubeError>
 
 /// Read and parse the client file from disk.
 pub(crate) fn load_credentials() -> Result<Credentials, YoutubeError> {
-    let path = config_path();
+    let path = config_path().ok_or_else(|| {
+        YoutubeError::Config(format!(
+            "No YouTube client found: this machine has no home folder, so the OAuth client \
+             at {} cannot be read. Save the client JSON from Google Cloud there (the app \
+             never creates or uploads this file).",
+            config_hint()
+        ))
+    })?;
     let text = std::fs::read_to_string(&path).map_err(|_| {
         YoutubeError::Config(format!(
             "No YouTube client found. Save the OAuth client JSON from Google Cloud at {} \
@@ -772,8 +815,12 @@ pub(crate) enum YoutubeError {
     Config(String),
     /// Offline, DNS, TLS, socket.
     Network(String),
-    /// Sign-in rejected, cancelled, or no refresh token stored.
+    /// Sign-in rejected, cancelled, or a token Google refused.
     Auth(String),
+    /// No refresh token in the Keychain: the editor has not signed in yet. Its
+    /// own variant because "not signed in" is a different screen state from a
+    /// rejected sign-in, even though the same button fixes both.
+    NotSignedIn,
     /// An API call came back non-2xx.
     Api {
         status: u16,
@@ -786,6 +833,10 @@ pub(crate) enum YoutubeError {
     Channel(String),
     /// The Keychain refused to read or write the refresh token.
     Keychain(String),
+    /// The chosen playlist cannot take the video (deleted, not this channel's,
+    /// unsupported). Its own variant so the sentence written for that case is
+    /// never re-labelled as a network failure by the screen's failure mapper.
+    PlaylistStep(String),
     /// The editor cancelled the transfer. Not a failure, so the screen says so
     /// in plain language instead of red.
     Cancelled,
@@ -793,30 +844,37 @@ pub(crate) enum YoutubeError {
 
 impl YoutubeError {
     /// One plain-language sentence, safe to show in the status row.
+    ///
+    /// No status codes: "403" is not something an editor can act on, while
+    /// Google's own message and reason name what the channel or playlist did
+    /// wrong.
     pub(crate) fn message(&self) -> String {
         match self {
             YoutubeError::Config(message)
             | YoutubeError::Network(message)
             | YoutubeError::Auth(message)
             | YoutubeError::Keychain(message)
-            | YoutubeError::Channel(message) => message.clone(),
+            | YoutubeError::Channel(message)
+            | YoutubeError::PlaylistStep(message) => message.clone(),
+            YoutubeError::NotSignedIn => {
+                "Not signed in to YouTube. Sign in from the upload screen first.".into()
+            }
             YoutubeError::Cancelled => {
                 "The upload was cancelled. The file is still on disk.".into()
             }
             YoutubeError::Api {
-                status,
-                message,
-                reason,
+                message, reason, ..
             } => match reason.as_deref() {
-                Some("client_user_mismatch") => format!(
+                Some("client_user_mismatch") => {
                     "This Google account is not the one that created the Cloud project. \
                      A Personal-mode OAuth client only authorises that single account \
                      (client_user_mismatch). Sign in with it, or switch the project to \
-                     External in the Cloud console. [{status}]"
-                ),
+                     External in the Cloud console."
+                        .into()
+                }
                 Some("invalid_client") | Some("unauthorized_client") => format!(
-                    "Google rejected the app's client id or secret. Check {} against the \
-                     OAuth client in your Cloud project. [{status}: {message}]",
+                    "Google rejected the app's client id or secret ({message}). Check {} \
+                     against the OAuth client in your Cloud project.",
                     config_hint()
                 ),
                 Some("invalid_grant") => format!(
@@ -824,9 +882,9 @@ impl YoutubeError {
                      (invalid_grant: {message}). Disconnect and sign in again."
                 ),
                 Some(reason) => {
-                    format!("YouTube refused the call ({status} · {reason}): {message}")
+                    format!("YouTube refused the call ({reason}): {message}")
                 }
-                None => format!("YouTube refused the call ({status}): {message}"),
+                None => format!("YouTube refused the call: {message}"),
             },
         }
     }
@@ -1248,11 +1306,7 @@ impl<H: HttpTransport, S: TokenStore> AuthSession<H, S> {
                 return Ok(cached.token.clone());
             }
         }
-        let refresh_token = self.store.load()?.ok_or_else(|| {
-            YoutubeError::Auth(
-                "Not signed in to YouTube. Sign in from the upload screen first.".into(),
-            )
-        })?;
+        let refresh_token = self.store.load()?.ok_or(YoutubeError::NotSignedIn)?;
         let credentials = self.credentials()?;
         let request = token_request(
             TokenRequest::Refresh {
@@ -1279,19 +1333,13 @@ impl<H: HttpTransport, S: TokenStore> AuthSession<H, S> {
         &mut self,
         request: HttpRequest,
     ) -> Result<HttpResponse, YoutubeError> {
-        let token = self.access_token()?;
-        let response = self.http.send(
-            &request
-                .clone()
-                .with_header("Authorization", &bearer(&token)),
-        )?;
-        if response.status != 401 {
-            return Ok(response);
-        }
-        self.cached = None;
-        let token = self.access_token()?;
-        self.http
-            .send(&request.with_header("Authorization", &bearer(&token)))
+        let send = |session: &mut Self, request: HttpRequest| {
+            let token = session.access_token()?;
+            session
+                .http
+                .send(&request.with_header("Authorization", &bearer(&token)))
+        };
+        self.send_with_retry(send, request)
     }
 
     /// Authorized GET returning parsed JSON. Tickets 03-06 use this for
@@ -1315,18 +1363,28 @@ impl<H: HttpTransport, S: TokenStore> AuthSession<H, S> {
         body: &FileBody,
         progress: &mut dyn FnMut(u64),
     ) -> Result<HttpResponse, YoutubeError> {
-        let token = self.access_token()?;
-        let authorized = request
-            .clone()
-            .with_header("Authorization", &bearer(&token));
-        let response = self.http.send_file(&authorized, body, &mut *progress)?;
+        let send = |session: &mut Self, request: HttpRequest| {
+            let token = session.access_token()?;
+            let authorized = request.with_header("Authorization", &bearer(&token));
+            session.http.send_file(&authorized, body, &mut *progress)
+        };
+        self.send_with_retry(send, request)
+    }
+
+    /// The 401 rule, once: send the request, and when Google says the token is
+    /// dead, drop the cached token, get a fresh one and replay the same request
+    /// — exactly once, so a genuinely unauthorised call still fails.
+    fn send_with_retry(
+        &mut self,
+        mut send: impl FnMut(&mut Self, HttpRequest) -> Result<HttpResponse, YoutubeError>,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, YoutubeError> {
+        let response = send(self, request.clone())?;
         if response.status != 401 {
             return Ok(response);
         }
         self.cached = None;
-        let token = self.access_token()?;
-        let authorized = request.with_header("Authorization", &bearer(&token));
-        self.http.send_file(&authorized, body, &mut *progress)
+        send(self, request)
     }
 
     /// Display name of the channel the token belongs to.
@@ -1644,9 +1702,52 @@ pub(crate) const CATEGORY_REGION: &str = "ES";
 /// Cached category id, next to the OAuth client in Application Support.
 pub(crate) const CATEGORY_CACHE_FILE: &str = "youtube-category.json";
 
-/// Where the resolved `categoryId` is remembered between runs.
-pub(crate) fn category_cache_path() -> PathBuf {
-    support_dir().join(CATEGORY_CACHE_FILE)
+/// Where the resolved `categoryId` is remembered between runs; `None` when the
+/// machine has no home folder, in which case nothing is cached.
+pub(crate) fn category_cache_path() -> Option<PathBuf> {
+    support_dir().map(|dir| dir.join(CATEGORY_CACHE_FILE))
+}
+
+/// The visibility this screen can give a video. `public` is deliberately not a
+/// variant: the spec says this screen never publishes, so the type cannot say
+/// it (publishing is a later, deliberate action in Studio).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    /// The default. YouTube's Spanish UI calls it "Oculto".
+    #[default]
+    Unlisted,
+    /// Hidden even with the link.
+    Private,
+}
+
+impl Visibility {
+    /// Both choices, in the order the screen shows them.
+    pub(crate) const ALL: [Visibility; 2] = [Visibility::Unlisted, Visibility::Private];
+
+    /// The `status.privacyStatus` value YouTube expects, and the name this
+    /// choice travels under in `upload.json`.
+    pub(crate) fn privacy_status(self) -> &'static str {
+        match self {
+            Visibility::Unlisted => "unlisted",
+            Visibility::Private => "private",
+        }
+    }
+
+    /// The row label the editor reads.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Visibility::Unlisted => "Oculto (unlisted)",
+            Visibility::Private => "Privado (private)",
+        }
+    }
+
+    /// Read a persisted value back. An unknown name is `None`, so a record from
+    /// a future version is ignored instead of guessed at.
+    pub(crate) fn from_str(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|visibility| visibility.privacy_status() == text.trim())
+    }
 }
 
 /// What the insert body carries before the bytes move. Edits made while the
@@ -1657,6 +1758,9 @@ pub(crate) struct UploadMetadata {
     pub(crate) title: String,
     pub(crate) description: String,
     pub(crate) category_id: String,
+    /// Applied by the finalize `videos.update`. The insert itself is always
+    /// `private`, whatever this says (spec "Decisions" 2).
+    pub(crate) visibility: Visibility,
 }
 
 /// One thing the worker shows the UI while a transfer runs.
@@ -1789,26 +1893,40 @@ pub(crate) fn probe_outcome(response: &HttpResponse) -> Result<ProbeOutcome, You
     }
 }
 
-/// The cached `Sports` id, if one was resolved on an earlier run.
-pub(crate) fn read_cached_category(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let id = json.get("categoryId")?.as_str()?.trim();
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_string())
+/// Read one of the small JSON caches under Application Support. A missing,
+/// unreadable or malformed file is simply no cache: the caller fetches again.
+pub(crate) fn read_json_cache(path: Option<&Path>) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Write one of the small JSON caches. A failure costs one extra call (or one
+/// forgotten preselection) next launch, so it never fails the caller. `None`
+/// means there is no cache directory to write to.
+pub(crate) fn write_json_cache(path: Option<&Path>, value: &serde_json::Value) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    let _ = std::fs::write(path, value.to_string());
+}
+
+/// The cached `Sports` id, if one was resolved on an earlier run.
+pub(crate) fn read_cached_category(path: Option<&Path>) -> Option<String> {
+    let json = read_json_cache(path)?;
+    let id = json.get("categoryId")?.as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Remember the resolved id. A failure here costs one extra call next launch,
 /// so it never fails the upload.
-pub(crate) fn write_cached_category(path: &Path, category_id: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let body = serde_json::json!({ "categoryId": category_id, "regionCode": CATEGORY_REGION });
-    let _ = std::fs::write(path, body.to_string());
+pub(crate) fn write_cached_category(path: Option<&Path>, category_id: &str) {
+    write_json_cache(
+        path,
+        &serde_json::json!({ "categoryId": category_id, "regionCode": CATEGORY_REGION }),
+    );
 }
 
 /// `videoCategories.list?part=snippet&regionCode=ES` — one unit, once, cached.
@@ -1835,7 +1953,7 @@ pub(crate) fn parse_category_id(json: &serde_json::Value) -> Option<String> {
 /// losing a transfer over.
 pub(crate) fn resolve_category_id<H: HttpTransport, S: TokenStore>(
     session: &mut AuthSession<H, S>,
-    cache_path: &Path,
+    cache_path: Option<&Path>,
 ) -> String {
     if let Some(cached) = read_cached_category(cache_path) {
         return cached;
@@ -2031,6 +2149,25 @@ impl FinalizeStep {
             FinalizeStep::Playlist => "Playlist",
         }
     }
+
+    /// Stable name in `upload.json`, so a restart in the middle of finalize
+    /// knows which steps YouTube already accepted.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FinalizeStep::Metadata => "metadata",
+            FinalizeStep::Thumbnail => "thumbnail",
+            FinalizeStep::Playlist => "playlist",
+        }
+    }
+
+    /// Read a persisted name back. An unknown name is skipped rather than
+    /// guessed at, so a record from a future version re-runs the step it does
+    /// not understand — a cheap call, never a lost video.
+    pub(crate) fn from_str(text: &str) -> Option<Self> {
+        FINALIZE_ORDER
+            .into_iter()
+            .find(|step| step.as_str() == text.trim())
+    }
 }
 
 /// The order the steps run in. A retry resumes at the first unapplied one.
@@ -2076,7 +2213,7 @@ pub(crate) fn videos_update_request(video_id: &str, metadata: &UploadMetadata) -
             "categoryId": metadata.category_id,
         },
         "status": {
-            "privacyStatus": "unlisted",
+            "privacyStatus": metadata.visibility.privacy_status(),
             "embeddable": true,
             "publicStatsViewable": true,
             "license": "youtube",
@@ -2200,11 +2337,29 @@ pub(crate) fn finalize_video<H: HttpTransport, S: TokenStore>(
         }
         report(FinalizeEvent::Started(step));
         let result = match step {
-            FinalizeStep::Metadata => apply_metadata_step(session, video_id, metadata),
-            FinalizeStep::Thumbnail => apply_thumbnail_step(session, video_id, thumbnail_path),
-            FinalizeStep::Playlist => {
-                apply_playlist_step(session, video_id, plan.playlist_id.as_deref())
-            }
+            FinalizeStep::Metadata => apply_step(
+                session,
+                || Ok(videos_update_request(video_id, metadata)),
+                api_error,
+            ),
+            FinalizeStep::Thumbnail => match thumbnail_path {
+                Some(path) => apply_step(
+                    session,
+                    || Ok(thumbnails_set_request(video_id, thumbnail_bytes(path)?)),
+                    api_error,
+                ),
+                // `runnable` above guarantees a cover for this step.
+                None => Ok(()),
+            },
+            FinalizeStep::Playlist => match plan.playlist_id.as_deref() {
+                Some(playlist_id) => apply_step(
+                    session,
+                    || Ok(playlist_items_insert_request(video_id, playlist_id)),
+                    playlist_step_error,
+                ),
+                // `runnable` above guarantees a chosen playlist for this step.
+                None => Ok(()),
+            },
         };
         match result {
             Ok(()) => {
@@ -2225,50 +2380,20 @@ pub(crate) fn finalize_video<H: HttpTransport, S: TokenStore>(
     outcome
 }
 
-fn apply_metadata_step<H: HttpTransport, S: TokenStore>(
+/// One finalize step, in the shape all three share: build the request, send it
+/// authorized, and turn a non-2xx into the error the step reports. `refusal` is
+/// how that step words a rejection — the playlist step has its own sentence for
+/// a stale playlist, the other two keep Google's message.
+fn apply_step<H: HttpTransport, S: TokenStore>(
     session: &mut AuthSession<H, S>,
-    video_id: &str,
-    metadata: &UploadMetadata,
+    build: impl FnOnce() -> Result<HttpRequest, YoutubeError>,
+    refusal: fn(&HttpResponse) -> YoutubeError,
 ) -> Result<(), YoutubeError> {
-    let response = session.send_authorized(videos_update_request(video_id, metadata))?;
-    if !response.is_success() {
-        return Err(api_error(&response));
-    }
-    Ok(())
-}
-
-fn apply_thumbnail_step<H: HttpTransport, S: TokenStore>(
-    session: &mut AuthSession<H, S>,
-    video_id: &str,
-    thumbnail_path: Option<&Path>,
-) -> Result<(), YoutubeError> {
-    let Some(path) = thumbnail_path else {
+    let response = session.send_authorized(build()?)?;
+    if response.is_success() {
         return Ok(());
-    };
-    let jpeg = thumbnail_bytes(path)?;
-    let response = session.send_authorized(thumbnails_set_request(video_id, jpeg))?;
-    if !response.is_success() {
-        return Err(api_error(&response));
     }
-    Ok(())
-}
-
-/// The chosen playlist's `playlistItems.insert`, run after the thumbnail, and
-/// as non-fatal as the thumbnail's: the video is already up, so a playlist that
-/// no longer exists is one cheap retry, never a lost upload.
-fn apply_playlist_step<H: HttpTransport, S: TokenStore>(
-    session: &mut AuthSession<H, S>,
-    video_id: &str,
-    playlist_id: Option<&str>,
-) -> Result<(), YoutubeError> {
-    let Some(playlist_id) = playlist_id else {
-        return Ok(());
-    };
-    let response = session.send_authorized(playlist_items_insert_request(video_id, playlist_id))?;
-    if !response.is_success() {
-        return Err(playlist_step_error(&response));
-    }
-    Ok(())
+    Err(refusal(&response))
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,9 +2412,10 @@ pub(crate) struct Playlist {
 /// client and the category cache.
 pub(crate) const PLAYLIST_CACHE_FILE: &str = "youtube-playlists.json";
 
-/// `~/Library/Application Support/Video Cropper/youtube-playlists.json`.
-pub(crate) fn playlist_cache_path() -> PathBuf {
-    support_dir().join(PLAYLIST_CACHE_FILE)
+/// `~/Library/Application Support/Video Cropper/youtube-playlists.json`, or
+/// `None` when there is no home folder to cache under.
+pub(crate) fn playlist_cache_path() -> Option<PathBuf> {
+    support_dir().map(|dir| dir.join(PLAYLIST_CACHE_FILE))
 }
 
 /// `playlists.list?part=snippet&mine=true&maxResults=50` — one unit per page.
@@ -2357,21 +2483,17 @@ pub(crate) fn fetch_playlists<H: HttpTransport, S: TokenStore>(
 }
 
 /// The cached playlists, or `None` when the file is missing, unreadable or not
-/// the shape [`write_cached_playlists`] wrote. A bad cache costs one call, and
-/// nothing else.
-pub(crate) fn read_cached_playlists(path: &Path) -> Option<Vec<Playlist>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+/// the shape [`write_cached_playlists`] wrote. A bad cache costs one Refresh,
+/// and nothing else.
+pub(crate) fn read_cached_playlists(path: Option<&Path>) -> Option<Vec<Playlist>> {
+    let json = read_json_cache(path)?;
     let items = json.get("playlists")?.as_array()?;
     Some(items.iter().filter_map(parse_playlist).collect())
 }
 
 /// Remember the list so the picker opens without a call. A failure here costs
 /// one extra call next launch, so it never fails the screen.
-pub(crate) fn write_cached_playlists(path: &Path, playlists: &[Playlist]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+pub(crate) fn write_cached_playlists(path: Option<&Path>, playlists: &[Playlist]) {
     let items = playlists
         .iter()
         .map(|playlist| {
@@ -2381,8 +2503,7 @@ pub(crate) fn write_cached_playlists(path: &Path, playlists: &[Playlist]) {
             })
         })
         .collect::<Vec<_>>();
-    let body = serde_json::json!({ "playlists": items });
-    let _ = std::fs::write(path, body.to_string());
+    write_json_cache(path, &serde_json::json!({ "playlists": items }));
 }
 
 /// What one load of the picker produced: the titles to show, and — when the
@@ -2394,26 +2515,16 @@ pub(crate) struct PlaylistLoad {
     pub(crate) error: Option<String>,
 }
 
-/// The playlists the picker shows: the cache unless `refresh`, otherwise one
-/// `playlists.list` (all its pages) written back to the cache.
-///
-/// `refresh` is the editor's Refresh action, so it always goes to the network;
-/// when that call fails the cached titles are still shown, with the reason, so a
-/// Refresh never empties the picker.
-pub(crate) fn load_playlists<H: HttpTransport, S: TokenStore>(
+/// The playlists the picker shows after an explicit **Refresh**: every page of
+/// `playlists.list`, written back to the cache. When the call fails the cached
+/// titles are still shown, with the reason, so a Refresh never empties the
+/// picker. Opening the screen does not come through here (ticket 01: opening
+/// touches no network); it reads [`read_cached_playlists`] instead.
+pub(crate) fn refresh_playlists<H: HttpTransport, S: TokenStore>(
     session: &mut AuthSession<H, S>,
-    cache_path: &Path,
-    refresh: bool,
+    cache_path: Option<&Path>,
 ) -> PlaylistLoad {
     let cached = read_cached_playlists(cache_path);
-    if !refresh {
-        if let Some(playlists) = cached.clone() {
-            return PlaylistLoad {
-                playlists,
-                error: None,
-            };
-        }
-    }
     match fetch_playlists(session) {
         Ok(playlists) => {
             write_cached_playlists(cache_path, &playlists);
@@ -2469,12 +2580,12 @@ pub(crate) fn playlist_step_error(response: &HttpResponse) -> YoutubeError {
     if !stale {
         return error;
     }
-    YoutubeError::Network(format!(
+    YoutubeError::PlaylistStep(
         "That playlist is no longer on this channel, so the video was not filed into it. \
          The upload itself worked — press Refresh in the playlist picker, choose another \
-         playlist and use Retry finalize. [{}]",
-        response.status
-    ))
+         playlist and use Retry finalize."
+            .into(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2510,7 +2621,15 @@ pub(crate) fn sign_in<H: HttpTransport, S: TokenStore>(
     let state = random_token();
     let server = LoopbackServer::bind()?;
     let redirect_uri = server.redirect_uri();
-    let url = consent_url(&credentials.client_id, &redirect_uri, &pkce, &state);
+    // Consent only buys a refresh token, so only ask for it when there is none.
+    let needs_refresh_token = !session.has_stored_token()?;
+    let url = consent_url(
+        &credentials.client_id,
+        &redirect_uri,
+        &pkce,
+        &state,
+        needs_refresh_token,
+    );
     open(&url).map_err(|error| {
         YoutubeError::Auth(format!(
             "Could not open a browser for the Google sign-in ({error}). The address to open by \
@@ -2816,11 +2935,13 @@ mod tests {
     #[test]
     fn consent_url_requests_offline_access_with_s256_pkce() {
         let pkce = Pkce::from_verifier("verifier-value");
+        // No refresh token stored yet: this is the sign-in that has to ask for one.
         let url = consent_url(
             "client-id.apps.googleusercontent.com",
             "http://127.0.0.1:51234/oauth2callback",
             &pkce,
             "state-1",
+            true,
         );
         assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
         let request = HttpRequest::get(url.as_str());
@@ -2855,11 +2976,30 @@ mod tests {
             "http://127.0.0.1:1/oauth2callback",
             &Pkce::generate(),
             "s",
+            false,
         );
         assert_eq!(
             param(&HttpRequest::get(url), "scope").as_deref(),
             Some(SCOPE)
         );
+    }
+
+    #[test]
+    fn a_second_sign_in_does_not_force_the_consent_screen_again() {
+        // A stored refresh token means consent buys nothing, so it is not asked
+        // for: the editor should not have to click through Google's consent
+        // screen to re-authorise a client they already granted.
+        let url = consent_url(
+            "id",
+            "http://127.0.0.1:1/oauth2callback",
+            &Pkce::generate(),
+            "s",
+            false,
+        );
+        let request = HttpRequest::get(url);
+        assert_eq!(param(&request, "prompt"), None);
+        // Offline access is still requested: it is what keeps the session alive.
+        assert_eq!(param(&request, "access_type").as_deref(), Some("offline"));
     }
 
     // ---- redirect handling ------------------------------------------------
@@ -3277,10 +3417,7 @@ mod tests {
             headers: Vec::new(),
             body: b"backend error".to_vec(),
         });
-        assert_eq!(
-            error.message(),
-            "YouTube refused the call (500): backend error"
-        );
+        assert_eq!(error.message(), "YouTube refused the call: backend error");
     }
 
     // ---- resumable upload (ticket 03) -------------------------------------
@@ -3312,6 +3449,7 @@ mod tests {
             title: "Palencia 2-1 León · J5 · Masculina".into(),
             description: String::new(),
             category_id: DEFAULT_CATEGORY_ID.into(),
+            visibility: Visibility::Unlisted,
         }
     }
 
@@ -3489,7 +3627,8 @@ mod tests {
         let message = error.message();
         assert!(message.contains("exceeded your quota"), "{message}");
         assert!(message.contains("quotaExceeded"), "{message}");
-        assert!(message.contains("403"), "{message}");
+        // The status code is not something an editor can act on.
+        assert!(!message.contains("403"), "{message}");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -3729,11 +3868,11 @@ mod tests {
     #[test]
     fn the_category_id_is_read_from_the_cache_without_a_call() {
         let cache = categories_cache("cached");
-        write_cached_category(&cache, "22");
-        assert_eq!(read_cached_category(&cache).as_deref(), Some("22"));
+        write_cached_category(Some(&cache), "22");
+        assert_eq!(read_cached_category(Some(&cache)).as_deref(), Some("22"));
 
         let mut session = session(FakeHttp::new(Vec::new()), FakeStore::with("1//refresh"));
-        assert_eq!(resolve_category_id(&mut session, &cache), "22");
+        assert_eq!(resolve_category_id(&mut session, Some(&cache)), "22");
         assert!(session.http.sent().is_empty());
         let _ = std::fs::remove_file(&cache);
     }
@@ -3750,8 +3889,8 @@ mod tests {
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        assert_eq!(resolve_category_id(&mut session, &cache), "17");
-        assert_eq!(read_cached_category(&cache).as_deref(), Some("17"));
+        assert_eq!(resolve_category_id(&mut session, Some(&cache)), "17");
+        assert_eq!(read_cached_category(Some(&cache)).as_deref(), Some("17"));
         let call = &session.http.sent()[1];
         assert_eq!(call.method, "GET");
         assert_eq!(
@@ -3760,7 +3899,7 @@ mod tests {
         );
 
         // Second run: cached, so no network at all.
-        assert_eq!(resolve_category_id(&mut session, &cache), "17");
+        assert_eq!(resolve_category_id(&mut session, Some(&cache)), "17");
         assert_eq!(session.http.sent().len(), 2);
         let _ = std::fs::remove_file(&cache);
     }
@@ -3775,7 +3914,7 @@ mod tests {
         let mut session = session(http, FakeStore::with("1//refresh"));
 
         assert_eq!(
-            resolve_category_id(&mut session, &cache),
+            resolve_category_id(&mut session, Some(&cache)),
             DEFAULT_CATEGORY_ID
         );
         assert_eq!(DEFAULT_CATEGORY_ID, "17");
@@ -3862,6 +4001,44 @@ mod tests {
         assert_eq!(body["status"]["publicStatsViewable"], true);
         assert_eq!(body["status"]["license"], "youtube");
         assert_eq!(body["status"]["selfDeclaredMadeForKids"], false);
+    }
+
+    #[test]
+    fn the_update_body_carries_the_chosen_visibility_and_never_public() {
+        let private = videos_update_request(
+            "vid-1",
+            &UploadMetadata {
+                visibility: Visibility::Private,
+                ..metadata()
+            },
+        );
+        let body: serde_json::Value = serde_json::from_slice(&private.body).unwrap();
+        assert_eq!(body["status"]["privacyStatus"], "private");
+
+        // `public` is unrepresentable: the enum has exactly the two safe values,
+        // and the default is the unlisted one the spec asks for.
+        assert_eq!(Visibility::default(), Visibility::Unlisted);
+        assert!(!Visibility::ALL
+            .iter()
+            .any(|visibility| visibility.privacy_status() == "public"));
+        assert_eq!(Visibility::ALL.len(), 2);
+
+        // The insert stays `private` whatever the finalize choice is, so a
+        // half-described video is never visible.
+        let init = init_upload_request(&metadata(), 10);
+        let body: serde_json::Value = serde_json::from_slice(&init.body).unwrap();
+        assert_eq!(body["status"]["privacyStatus"], "private");
+    }
+
+    #[test]
+    fn request_debug_output_never_prints_the_bearer_token() {
+        let request = HttpRequest::get("https://example.test/a")
+            .with_header("Authorization", "Bearer ya29.secret");
+        let printed = format!("{request:?}");
+        assert!(!printed.contains("ya29.secret"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+        // Everything else is still there to debug with.
+        assert!(printed.contains("https://example.test/a"), "{printed}");
     }
 
     #[test]
@@ -4034,7 +4211,8 @@ mod tests {
             "{}",
             failure.message
         );
-        assert!(failure.message.contains("403"), "{}", failure.message);
+        // No status code: the editor acts on Google's sentence, not on "403".
+        assert!(!failure.message.contains("403"), "{}", failure.message);
         // The metadata step stays applied and no later step is attempted.
         assert_eq!(outcome.applied, vec![FinalizeStep::Metadata]);
         assert_eq!(session.http.sent().len(), 3);
@@ -4115,7 +4293,7 @@ mod tests {
             "{}",
             failure.message
         );
-        assert!(failure.message.contains("403"), "{}", failure.message);
+        assert!(!failure.message.contains("403"), "{}", failure.message);
         assert!(matches!(
             events.last(),
             Some(FinalizeEvent::Failed {
@@ -4155,7 +4333,7 @@ mod tests {
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let load = load_playlists(&mut session, &cache, false);
+        let load = refresh_playlists(&mut session, Some(&cache));
 
         assert_eq!(load.error, None);
         assert_eq!(
@@ -4197,7 +4375,7 @@ mod tests {
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let load = load_playlists(&mut session, &cache, false);
+        let load = refresh_playlists(&mut session, Some(&cache));
 
         assert_eq!(load.error, None);
         assert_eq!(
@@ -4221,51 +4399,44 @@ mod tests {
     }
 
     #[test]
-    fn the_cached_titles_are_reused_without_a_call() {
+    fn the_cached_titles_answer_without_a_call() {
         let cache = playlists_cache("cached");
         write_cached_playlists(
-            &cache,
+            Some(&cache),
             &[Playlist {
                 id: "PL9".into(),
                 title: "Alevín".into(),
             }],
         );
+        // This is the whole open-the-screen path: read the cache, no session,
+        // no token, no network (ticket 01).
         assert_eq!(
-            read_cached_playlists(&cache),
+            read_cached_playlists(Some(&cache)),
             Some(vec![Playlist {
                 id: "PL9".into(),
                 title: "Alevín".into(),
             }])
         );
-
-        // No canned reply at all: a cache hit must not ask YouTube anything.
-        let http = FakeHttp::new(vec![]);
-        let mut session = session(http, FakeStore::with("1//refresh"));
-        let load = load_playlists(&mut session, &cache, false);
-
-        assert_eq!(load.error, None);
-        assert_eq!(load.playlists.len(), 1);
-        assert!(session.http.sent().is_empty(), "no token call either");
         let _ = std::fs::remove_file(&cache);
     }
 
     #[test]
-    fn a_cache_that_cannot_be_read_costs_one_call_and_is_rewritten() {
+    fn a_cache_that_cannot_be_read_is_no_cache_until_a_refresh_rewrites_it() {
         let cache = playlists_cache("corrupt");
         std::fs::write(&cache, "{not json at all").unwrap();
-        assert_eq!(read_cached_playlists(&cache), None);
+        assert_eq!(read_cached_playlists(Some(&cache)), None);
 
         let http = FakeHttp::new(vec![
             token_reply(),
             response(200, &page(&item("PL1", "Primer equipo"), None)),
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
-        let load = load_playlists(&mut session, &cache, false);
+        let load = refresh_playlists(&mut session, Some(&cache));
 
         assert_eq!(load.error, None);
         assert_eq!(load.playlists.len(), 1);
         assert!(
-            read_cached_playlists(&cache).is_some(),
+            read_cached_playlists(Some(&cache)).is_some(),
             "the cache is rewritten"
         );
         let _ = std::fs::remove_file(&cache);
@@ -4275,7 +4446,7 @@ mod tests {
     fn a_refresh_that_fails_still_shows_the_cached_titles_with_the_reason() {
         let cache = playlists_cache("refresh-fails");
         write_cached_playlists(
-            &cache,
+            Some(&cache),
             &[Playlist {
                 id: "PL9".into(),
                 title: "Alevín".into(),
@@ -4284,7 +4455,7 @@ mod tests {
         let http = FakeHttp::new(vec![token_reply()]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let load = load_playlists(&mut session, &cache, true);
+        let load = refresh_playlists(&mut session, Some(&cache));
 
         assert_eq!(load.playlists.len(), 1, "the picker is never emptied");
         assert!(
@@ -4298,17 +4469,33 @@ mod tests {
     }
 
     #[test]
-    fn a_first_load_without_a_cache_and_without_a_network_says_so() {
+    fn a_refresh_without_a_cache_and_without_a_network_says_so() {
         let cache = playlists_cache("no-cache");
         let http = FakeHttp::new(vec![]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let load = load_playlists(&mut session, &cache, false);
+        let load = refresh_playlists(&mut session, Some(&cache));
 
         assert!(load.playlists.is_empty());
         assert!(load.error.is_some(), "a silent empty picker is a bug");
-        assert_eq!(read_cached_playlists(&cache), None);
+        assert_eq!(read_cached_playlists(Some(&cache)), None);
         let _ = std::fs::remove_file(&cache);
+    }
+
+    #[test]
+    fn a_machine_without_a_home_folder_simply_caches_nothing() {
+        // `None` is "no cache directory", never a relative path: writing into
+        // the process's working directory is how state ends up in a repo.
+        assert_eq!(read_cached_playlists(None), None);
+        write_cached_playlists(
+            None,
+            &[Playlist {
+                id: "PL1".into(),
+                title: "Primer equipo".into(),
+            }],
+        );
+        assert_eq!(read_cached_category(None), None);
+        write_cached_category(None, "17");
     }
 
     #[test]
@@ -4455,6 +4642,14 @@ mod tests {
         let _ = std::fs::remove_file(&cover);
     }
 
+    /// Finalize with only the playlist step left to run.
+    fn only_the_playlist_left(playlist_id: &str) -> FinalizePlan {
+        FinalizePlan {
+            applied: vec![FinalizeStep::Metadata, FinalizeStep::Thumbnail],
+            playlist_id: Some(playlist_id.into()),
+        }
+    }
+
     #[test]
     fn a_playlist_this_channel_cannot_file_into_is_not_a_silent_no_op() {
         let http = FakeHttp::new(vec![
@@ -4466,10 +4661,17 @@ mod tests {
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let error = apply_playlist_step(&mut session, "vid-1", Some("PLother"))
-            .expect_err("a refusal is never Ok(())");
+        let outcome = finalize_video(
+            &mut session,
+            "vid-1",
+            &metadata(),
+            None,
+            &only_the_playlist_left("PLother"),
+            &mut |_| {},
+        );
+        let failure = outcome.failed.expect("a refusal is never a silent skip");
 
-        assert!(error.message().contains("Refresh"), "{}", error.message());
+        assert!(failure.message.contains("Refresh"), "{}", failure.message);
         // The failed step's request is still a real insert, not a skipped step.
         assert_eq!(session.http.sent()[1].url, playlist_items_insert_url());
     }
@@ -4485,13 +4687,37 @@ mod tests {
         ]);
         let mut session = session(http, FakeStore::with("1//refresh"));
 
-        let error = apply_playlist_step(&mut session, "vid-1", Some("PL1")).unwrap_err();
+        let outcome = finalize_video(
+            &mut session,
+            "vid-1",
+            &metadata(),
+            None,
+            &only_the_playlist_left("PL1"),
+            &mut |_| {},
+        );
+        let failure = outcome.failed.expect("a quota error fails the step");
 
         assert!(
-            error.message().contains("quotaExceeded"),
+            failure.message.contains("quotaExceeded"),
             "{}",
-            error.message()
+            failure.message
         );
-        assert!(!error.message().contains("Refresh"), "{}", error.message());
+        assert!(!failure.message.contains("Refresh"), "{}", failure.message);
+    }
+
+    #[test]
+    fn the_persisted_step_and_visibility_names_round_trip() {
+        for step in FINALIZE_ORDER {
+            assert_eq!(FinalizeStep::from_str(step.as_str()), Some(step));
+        }
+        assert_eq!(FinalizeStep::from_str("teleporting"), None);
+
+        for visibility in Visibility::ALL {
+            assert_eq!(
+                Visibility::from_str(visibility.privacy_status()),
+                Some(visibility)
+            );
+        }
+        assert_eq!(Visibility::from_str("public"), None);
     }
 }

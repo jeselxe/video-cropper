@@ -402,7 +402,7 @@ impl CropPreview {
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|s| {
-                                        s.bg(rgb(0x262b32))
+                                        s.bg(rgb(HOVER))
                                             .border_color(rgb(ACCENT))
                                             .text_color(rgb(0xffffff))
                                     })
@@ -480,7 +480,7 @@ impl CropPreview {
                                     .text_color(rgb(if exporting { MUTED } else { 0xffffff }))
                                     .rounded_sm()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x2f74e0)))
+                                    .hover(|s| s.bg(rgb(ACCENT)))
                                     .child(if exporting {
                                         "Concatenating…"
                                     } else {
@@ -513,7 +513,7 @@ impl CropPreview {
                                         .text_color(rgb(TEXT))
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(rgb(0x262b32))
+                                            s.bg(rgb(HOVER))
                                                 .border_color(rgb(ACCENT))
                                                 .text_color(rgb(0xffffff))
                                         })

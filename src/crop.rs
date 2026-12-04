@@ -411,7 +411,7 @@ impl CropPreview {
                                     .text_color(rgb(0xffffff))
                                     .rounded_sm()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x2f74e0)))
+                                    .hover(|s| s.bg(rgb(ACCENT)))
                                     .child("Export clip")
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.pick_export_path(cx);

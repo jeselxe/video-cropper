@@ -122,7 +122,7 @@ pub(crate) fn button_cx(
         .rounded_sm()
         .cursor_pointer()
         .hover(|s| {
-            s.bg(rgb(0x262b32))
+            s.bg(rgb(HOVER))
                 .border_color(rgb(ACCENT))
                 .text_color(rgb(0xffffff))
         })
@@ -150,7 +150,7 @@ pub(crate) fn step_button(
         .rounded_sm()
         .cursor_pointer()
         .hover(|s| {
-            s.bg(rgb(0x262b32))
+            s.bg(rgb(HOVER))
                 .border_color(rgb(ACCENT))
                 .text_color(rgb(0xffffff))
         })

@@ -857,7 +857,7 @@ impl CropPreview {
                             .text_color(rgb(if generating { MUTED } else { 0xffffff }))
                             .rounded_sm()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x2f74e0)))
+                            .hover(|s| s.bg(rgb(ACCENT)))
                             .child(if generating {
                                 "Generating…"
                             } else {

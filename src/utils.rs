@@ -104,13 +104,25 @@ fn bundled_cover_renderer() -> Option<PathBuf> {
     dir.join("cli.py").is_file().then_some(dir)
 }
 
-fn install_cover_renderer(source: &Path) -> Option<PathBuf> {
+/// `~/Library/Application Support/Video Cropper` — the one writable home on
+/// macOS for state that is not a credential (caches, the upload record, the
+/// seeded cover renderer).
+///
+/// `None` when the environment has no `HOME`: falling back to a relative path
+/// would quietly write into the process's working directory instead, so callers
+/// treat "no home" as "no cache" (see the `Option<&Path>` cache arguments).
+pub(crate) fn support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let target = PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("Video Cropper")
-        .join("cover-generator");
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Video Cropper"),
+    )
+}
+
+fn install_cover_renderer(source: &Path) -> Option<PathBuf> {
+    let target = support_dir()?.join("cover-generator");
     // Only seed once: from then on this is the user's copy, backgrounds and all.
     if !target.join("cli.py").is_file() {
         copy_dir_without_state(source, &target).ok()?;

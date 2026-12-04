@@ -7,6 +7,12 @@ pub(crate) const BORDER: u32 = 0x2c3138;
 pub(crate) const TEXT: u32 = 0xe6e8eb;
 pub(crate) const MUTED: u32 = 0x8b929b;
 pub(crate) const ACCENT: u32 = 0x3b82f6;
+/// Hover surface for secondary controls: one step above [`PANEL_ALT`].
+pub(crate) const HOVER: u32 = 0x262b32;
+/// Failure copy and failed-step marks. This is DESIGN.md "Out Red" (#ef4444),
+/// the only red in the system; an error is the one place outside the timeline
+/// that has to read as a problem at a glance.
+pub(crate) const ERROR_TEXT: u32 = 0xef4444;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
