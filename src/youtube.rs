@@ -8,9 +8,10 @@
 //! [`AuthSession::get_json`].
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +82,37 @@ impl HttpRequest {
         }
     }
 
+    /// JSON POST, which is what the resumable-session initiation speaks.
+    pub(crate) fn post_json(url: impl Into<String>, body: &serde_json::Value) -> Self {
+        Self {
+            method: "POST".into(),
+            url: url.into(),
+            headers: vec![
+                (
+                    "Content-Type".into(),
+                    "application/json; charset=UTF-8".into(),
+                ),
+                ("Accept".into(), "application/json".into()),
+            ],
+            // `json!` values are serialisable by construction; a failure here
+            // would be a programming error, and an empty body is the honest
+            // result rather than a panic on a worker thread.
+            body: serde_json::to_vec(body).unwrap_or_default(),
+        }
+    }
+
+    /// A request whose payload is streamed from disk by
+    /// [`HttpTransport::send_file`]; `body` stays empty on purpose so a
+    /// multi-gigabyte file never lands in memory.
+    pub(crate) fn without_body(method: &str, url: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
     /// Replace (or add) a header, matching the name case-insensitively.
     pub(crate) fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers
@@ -109,20 +141,18 @@ impl HttpRequest {
     }
 }
 
-/// One HTTP response. Headers are kept as a list because Google repeats none
-/// today but `Range` (ticket 03) must survive verbatim.
+/// One HTTP response. Headers are kept as a list so `Location` (the resumable
+/// session URI) and `Range` (resume) survive verbatim.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
-    /// Kept as a list so ticket 03 can read `Range` back verbatim.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
 
 impl HttpResponse {
-    /// Ticket 03 reads `Range` / `Content-Range` here.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Read one header case-insensitively; `Location` and `Range` are how the
+    /// resumable protocol talks.
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -139,9 +169,68 @@ impl HttpResponse {
     }
 }
 
+/// Cooperative cancel for a running transfer. The worker checks it at every
+/// chunk boundary, so cancelling never waits for a multi-gigabyte PUT.
+pub(crate) type CancelFlag = Arc<AtomicBool>;
+
+/// A fresh, uncancelled flag. One per upload attempt, so a cancelled transfer
+/// cannot poison the next one.
+pub(crate) fn cancel_flag() -> CancelFlag {
+    Arc::new(AtomicBool::new(false))
+}
+
+pub(crate) fn cancel(flag: &CancelFlag) {
+    flag.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn is_cancelled(flag: &CancelFlag) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
+/// The bytes of a file to stream, never the bytes themselves.
+#[derive(Clone, Debug)]
+pub(crate) struct FileBody {
+    pub(crate) path: PathBuf,
+    /// First byte to send (`0` for a fresh transfer; ticket 06 resumes here).
+    pub(crate) offset: u64,
+    /// How many bytes to send from `offset`.
+    pub(crate) len: u64,
+    /// Checked between chunks; a set flag aborts with
+    /// [`YoutubeError::Cancelled`].
+    pub(crate) cancel: Option<CancelFlag>,
+}
+
+impl FileBody {
+    /// The whole file from byte zero — ticket 03's only shape.
+    pub(crate) fn whole(path: &Path, len: u64, cancel: &CancelFlag) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            offset: 0,
+            len,
+            cancel: Some(cancel.clone()),
+        }
+    }
+
+    /// Total size of the video, needed for `Content-Range`'s `/<total>`.
+    pub(crate) fn total(&self) -> u64 {
+        self.offset + self.len
+    }
+}
+
 /// The one place bytes leave the process. Tests replace this.
 pub(crate) trait HttpTransport: Send + Sync {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, YoutubeError>;
+
+    /// Stream `body` with `request`'s method, URL and headers, calling
+    /// `progress` with the running byte count as chunks leave the process.
+    /// The transport owns the read loop, so memory stays bounded however big
+    /// the file is; `request.body` is ignored.
+    fn send_file(
+        &self,
+        request: &HttpRequest,
+        body: &FileBody,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<HttpResponse, YoutubeError>;
 }
 
 /// Blocking HTTP over rustls. No overall timeout: ticket 03 streams a
@@ -171,17 +260,104 @@ impl HttpTransport for UreqHttp {
         } else {
             outgoing.send_bytes(&request.body)
         };
-        let response = match result {
-            Ok(response) => response,
-            // 4xx/5xx arrive as an error that still carries the body, which is
-            // where Google puts the explanation we show the editor.
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => {
-                return Err(YoutubeError::Network(format!(
-                    "Could not reach YouTube: {error}"
-                )))
+        finish_response(result)
+    }
+
+    fn send_file(
+        &self,
+        request: &HttpRequest,
+        body: &FileBody,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<HttpResponse, YoutubeError> {
+        let mut file = std::fs::File::open(&body.path).map_err(|error| {
+            YoutubeError::Network(format!(
+                "Could not read {} for the upload: {error}",
+                body.path.display()
+            ))
+        })?;
+        if body.offset > 0 {
+            file.seek(SeekFrom::Start(body.offset)).map_err(|error| {
+                YoutubeError::Network(format!(
+                    "Could not seek to byte {} in {}: {error}",
+                    body.offset,
+                    body.path.display()
+                ))
+            })?;
+        }
+        let mut outgoing = self.agent.request(&request.method, &request.url);
+        for (name, value) in &request.headers {
+            outgoing = outgoing.set(name, value);
+        }
+        let reader = ProgressReader {
+            inner: file.take(body.len),
+            cancel: body.cancel.clone(),
+            progress,
+            sent: 0,
+            last_report: Instant::now(),
+        };
+        let result = match outgoing.send(reader) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if body.cancel.as_ref().is_some_and(is_cancelled) {
+                    return Err(YoutubeError::Cancelled);
+                }
+                Err(error)
             }
         };
+        finish_response(result)
+    }
+}
+
+/// How often the transfer tells the UI how many bytes have left. The export
+/// progress bar polls at 50 ms, so 100 ms keeps the bar smooth without
+/// reporting every 16 KB chunk.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The file, one buffer at a time, with the byte count and the cancel flag
+/// checked on the way out. This is what keeps memory constant on a 3 GB upload.
+struct ProgressReader<'a> {
+    inner: std::io::Take<std::fs::File>,
+    cancel: Option<CancelFlag>,
+    progress: &'a mut dyn FnMut(u64),
+    sent: u64,
+    last_report: Instant,
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.as_ref().is_some_and(is_cancelled) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ));
+        }
+        let read = self.inner.read(buffer)?;
+        self.sent += read as u64;
+        let now = Instant::now();
+        if read == 0 || now.duration_since(self.last_report) >= PROGRESS_INTERVAL {
+            self.last_report = now;
+            (self.progress)(self.sent);
+        }
+        Ok(read)
+    }
+}
+
+/// Turn a ureq result into the crate's response shape: `4xx`/`5xx` arrive as an
+/// error that still carries the body, which is where Google puts the
+/// explanation we show the editor.
+fn finish_response(
+    result: Result<ureq::Response, ureq::Error>,
+) -> Result<HttpResponse, YoutubeError> {
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => {
+            return Err(YoutubeError::Network(format!(
+                "Could not reach YouTube: {error}"
+            )))
+        }
+    };
+    {
         let status = response.status();
         let mut headers = Vec::new();
         for name in response.headers_names() {
@@ -500,13 +676,19 @@ impl fmt::Debug for Credentials {
 /// `client_secret_*.json` (`{"installed": {"client_id": …, "client_secret": …}}`)
 /// and the flat form (`{"client_id": …, "client_secret": …}`).
 pub(crate) fn config_path() -> PathBuf {
+    support_dir().join(CONFIG_FILE)
+}
+
+/// `~/Library/Application Support/Video Cropper` — the one writable home on
+/// macOS for state that is not a credential (the OAuth client, the category
+/// cache).
+pub(crate) fn support_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
     home.join("Library")
         .join("Application Support")
         .join("Video Cropper")
-        .join(CONFIG_FILE)
 }
 
 /// Human-readable location used in error copy: the editor has to be able to
@@ -588,6 +770,9 @@ pub(crate) enum YoutubeError {
     },
     /// The Keychain refused to read or write the refresh token.
     Keychain(String),
+    /// The editor cancelled the transfer. Not a failure, so the screen says so
+    /// in plain language instead of red.
+    Cancelled,
 }
 
 impl YoutubeError {
@@ -598,6 +783,9 @@ impl YoutubeError {
             | YoutubeError::Network(message)
             | YoutubeError::Auth(message)
             | YoutubeError::Keychain(message) => message.clone(),
+            YoutubeError::Cancelled => {
+                "The upload was cancelled. The file is still on disk.".into()
+            }
             YoutubeError::Api {
                 status,
                 message,
@@ -1076,6 +1264,29 @@ impl<H: HttpTransport, S: TokenStore> AuthSession<H, S> {
         })
     }
 
+    /// Same replay rule as [`Self::send_authorized`], but the body streams from
+    /// disk: a replay reopens the file instead of holding a multi-gigabyte
+    /// buffer in memory, and `progress` restarts at zero for the second try.
+    pub(crate) fn send_authorized_file(
+        &mut self,
+        request: HttpRequest,
+        body: &FileBody,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<HttpResponse, YoutubeError> {
+        let token = self.access_token()?;
+        let authorized = request
+            .clone()
+            .with_header("Authorization", &bearer(&token));
+        let response = self.http.send_file(&authorized, body, &mut *progress)?;
+        if response.status != 401 {
+            return Ok(response);
+        }
+        self.cached = None;
+        let token = self.access_token()?;
+        let authorized = request.with_header("Authorization", &bearer(&token));
+        self.http.send_file(&authorized, body, &mut *progress)
+    }
+
     /// Display name of the channel the token belongs to.
     pub(crate) fn channel_name(&mut self) -> Result<String, YoutubeError> {
         let json = self.get_json(&channel_url())?;
@@ -1356,6 +1567,262 @@ fn status_reason(status: u16) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Resumable `videos.insert` (ticket 03)
+// ---------------------------------------------------------------------------
+
+/// The upload host is a different base path from the data API: the session is
+/// created at `/upload/youtube/v3/videos`, the bytes go to the session URI it
+/// returns.
+pub(crate) const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/youtube/v3";
+
+/// Only ever MP4: the Concat tab emits H.264/AAC MP4.
+pub(crate) const VIDEO_MIME: &str = "video/mp4";
+
+/// `Sports` in the category list YouTube serves for `regionCode=ES` (and for
+/// the default US list). Used when `videoCategories.list` cannot answer, so a
+/// quota error or an offline moment never blocks an upload.
+pub(crate) const DEFAULT_CATEGORY_ID: &str = "17";
+
+/// Region asked of `videoCategories.list`; the app is for Spanish football.
+pub(crate) const CATEGORY_REGION: &str = "ES";
+
+/// Cached category id, next to the OAuth client in Application Support.
+pub(crate) const CATEGORY_CACHE_FILE: &str = "youtube-category.json";
+
+/// Where the resolved `categoryId` is remembered between runs.
+pub(crate) fn category_cache_path() -> PathBuf {
+    support_dir().join(CATEGORY_CACHE_FILE)
+}
+
+/// What the insert body carries before the bytes move. Edits made while the
+/// transfer runs travel in ticket 04's finalize `videos.update`, so the values
+/// here are a snapshot, not the last word.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UploadMetadata {
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) category_id: String,
+}
+
+/// One thing the worker shows the UI while a transfer runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UploadEvent {
+    /// The resumable session exists. Ticket 06 persists this URI.
+    Session(String),
+    /// Bytes have left the process; emitted at most every 100 ms.
+    Progress { sent: u64, total: u64 },
+}
+
+/// What a completed transfer yields: the id YouTube mints at `201 Created`,
+/// which is what ticket 04's finalize calls need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadOutcome {
+    pub(crate) video_id: String,
+    pub(crate) session_uri: String,
+}
+
+/// `POST .../videos?uploadType=resumable` — session initiation. The query
+/// carries `part` and `notifySubscribers` (a query parameter, never a body
+/// field: spec "Traps") and the headers announce the payload that follows.
+pub(crate) fn resumable_init_url() -> String {
+    format!("{UPLOAD_BASE}/videos?uploadType=resumable&part=snippet,status&notifySubscribers=false")
+}
+
+/// The initiation request: metadata in the body, payload shape in the headers.
+///
+/// `status.privacyStatus` is always set explicitly: omitting it defaults to
+/// `public`, which would publish a half-described video (spec "Decisions" 2).
+pub(crate) fn init_upload_request(metadata: &UploadMetadata, total_bytes: u64) -> HttpRequest {
+    let mut snippet = serde_json::json!({
+        "title": metadata.title,
+        "categoryId": metadata.category_id,
+    });
+    // Belt and braces: if ticket 04's finalize never runs, the description the
+    // editor had already typed still lands with the video.
+    if !metadata.description.trim().is_empty() {
+        snippet["description"] = serde_json::Value::String(metadata.description.clone());
+    }
+    let body = serde_json::json!({
+        "snippet": snippet,
+        "status": { "privacyStatus": "private" },
+    });
+    HttpRequest::post_json(resumable_init_url(), &body)
+        .with_header("X-Upload-Content-Length", &total_bytes.to_string())
+        .with_header("X-Upload-Content-Type", VIDEO_MIME)
+}
+
+/// The session URI comes back in `Location`, not in the body.
+pub(crate) fn session_uri(response: &HttpResponse) -> Result<String, YoutubeError> {
+    match response.header("Location") {
+        Some(uri) if !uri.trim().is_empty() => Ok(uri.trim().to_string()),
+        _ => Err(YoutubeError::Api {
+            status: response.status,
+            message: "YouTube accepted the upload but returned no session URI \
+                      (no Location header), so the transfer cannot start."
+                .into(),
+            reason: None,
+        }),
+    }
+}
+
+/// `201 Created` (or `200`) body: `{"kind": "youtube#video", "id": "…"}`.
+pub(crate) fn uploaded_video_id(response: &HttpResponse) -> Result<String, YoutubeError> {
+    let json: serde_json::Value = serde_json::from_slice(&response.body).map_err(|error| {
+        YoutubeError::Network(format!("YouTube's upload reply was not JSON: {error}"))
+    })?;
+    match json.get("id").and_then(|value| value.as_str()) {
+        Some(id) if !id.trim().is_empty() => Ok(id.trim().to_string()),
+        _ => Err(YoutubeError::Network(
+            "YouTube finished the upload without naming the video, so there is nothing to \
+             finalize."
+                .into(),
+        )),
+    }
+}
+
+/// Where a `308 Resume Incomplete` says to continue: `Range: bytes=0-N` means
+/// byte `N` arrived and `N+1` is next. `None` for a fresh session (no `Range`
+/// header). Ticket 06 persists the result; ticket 03 only reads it back.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resume_offset(response: &HttpResponse) -> Option<u64> {
+    let range = response.header("Range")?;
+    let (_, span) = range.split_once('=')?;
+    let (_, last) = span.split_once('-')?;
+    last.trim().parse::<u64>().ok().map(|last| last + 1)
+}
+
+/// The cached `Sports` id, if one was resolved on an earlier run.
+pub(crate) fn read_cached_category(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let id = json.get("categoryId")?.as_str()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Remember the resolved id. A failure here costs one extra call next launch,
+/// so it never fails the upload.
+pub(crate) fn write_cached_category(path: &Path, category_id: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "categoryId": category_id, "regionCode": CATEGORY_REGION });
+    let _ = std::fs::write(path, body.to_string());
+}
+
+/// `videoCategories.list?part=snippet&regionCode=ES` — one unit, once, cached.
+pub(crate) fn video_categories_url(region: &str) -> String {
+    format!("{API_BASE}/videoCategories?part=snippet&regionCode={region}")
+}
+
+/// The id whose snippet title is `Sports` (English) or `Deportes` (Spanish).
+pub(crate) fn parse_category_id(json: &serde_json::Value) -> Option<String> {
+    let items = json.get("items")?.as_array()?;
+    items.iter().find_map(|item| {
+        let title = item.pointer("/snippet/title")?.as_str()?.trim();
+        let sports = title.eq_ignore_ascii_case("sports") || title.eq_ignore_ascii_case("deportes");
+        if !sports {
+            return None;
+        }
+        let id = item.get("id")?.as_str()?.trim();
+        (!id.is_empty()).then(|| id.to_string())
+    })
+}
+
+/// The category id to upload with: the cache, then one `videoCategories.list`,
+/// then [`DEFAULT_CATEGORY_ID`]. Never an error, because a category is not worth
+/// losing a transfer over.
+pub(crate) fn resolve_category_id<H: HttpTransport, S: TokenStore>(
+    session: &mut AuthSession<H, S>,
+    cache_path: &Path,
+) -> String {
+    if let Some(cached) = read_cached_category(cache_path) {
+        return cached;
+    }
+    match session.get_json(&video_categories_url(CATEGORY_REGION)) {
+        Ok(json) => match parse_category_id(&json) {
+            Some(id) => {
+                write_cached_category(cache_path, &id);
+                id
+            }
+            None => DEFAULT_CATEGORY_ID.to_string(),
+        },
+        Err(_) => DEFAULT_CATEGORY_ID.to_string(),
+    }
+}
+
+/// Initiate a resumable session, stream the file to it and return the id
+/// YouTube minted. Runs on a worker thread: it blocks for the length of the
+/// transfer, reports progress through `report` and stops at the next chunk
+/// when `cancel` is set.
+pub(crate) fn upload_video<H: HttpTransport, S: TokenStore>(
+    session: &mut AuthSession<H, S>,
+    path: &Path,
+    metadata: &UploadMetadata,
+    cancel: &CancelFlag,
+    report: &mut dyn FnMut(UploadEvent),
+) -> Result<UploadOutcome, YoutubeError> {
+    if is_cancelled(cancel) {
+        return Err(YoutubeError::Cancelled);
+    }
+    let total = std::fs::metadata(path)
+        .map_err(|error| {
+            YoutubeError::Network(format!(
+                "Could not read {} for the upload: {error}",
+                path.display()
+            ))
+        })?
+        .len();
+    if total == 0 {
+        return Err(YoutubeError::Network(format!(
+            "{} is empty, so there is nothing to upload.",
+            path.display()
+        )));
+    }
+
+    let initiation = session.send_authorized(init_upload_request(metadata, total))?;
+    if !initiation.is_success() {
+        return Err(api_error(&initiation));
+    }
+    let session_uri = session_uri(&initiation)?;
+    report(UploadEvent::Session(session_uri.clone()));
+
+    if is_cancelled(cancel) {
+        return Err(YoutubeError::Cancelled);
+    }
+
+    // One PUT of every byte. Chunked/multi-request transfers and their `308`
+    // resume handling belong to ticket 06; `Content-Range` is still sent
+    // because it is the documented shape of a resumable write.
+    let body = FileBody::whole(path, total, cancel);
+    let put = HttpRequest::without_body("PUT", session_uri.clone())
+        .with_header("Content-Length", &total.to_string())
+        .with_header("Content-Type", VIDEO_MIME)
+        .with_header(
+            "Content-Range",
+            &format!("bytes {}-{}/{total}", body.offset, body.total() - 1),
+        );
+    let response = {
+        let mut on_bytes = |sent: u64| report(UploadEvent::Progress { sent, total });
+        session.send_authorized_file(put, &body, &mut on_bytes)?
+    };
+
+    if is_cancelled(cancel) {
+        return Err(YoutubeError::Cancelled);
+    }
+    if !response.is_success() {
+        return Err(api_error(&response));
+    }
+    Ok(UploadOutcome {
+        video_id: uploaded_video_id(&response)?,
+        session_uri,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Sign-in orchestration
 // ---------------------------------------------------------------------------
 
@@ -1427,6 +1894,8 @@ mod tests {
 
     struct FakeHttp {
         sent: Mutex<Vec<HttpRequest>>,
+        /// The file bodies the uploader streamed, in order.
+        files: Mutex<Vec<FileBody>>,
         replies: Mutex<VecDeque<HttpResponse>>,
     }
 
@@ -1434,6 +1903,7 @@ mod tests {
         fn new(replies: Vec<HttpResponse>) -> Self {
             Self {
                 sent: Mutex::new(Vec::new()),
+                files: Mutex::new(Vec::new()),
                 replies: Mutex::new(replies.into()),
             }
         }
@@ -1441,11 +1911,34 @@ mod tests {
         fn sent(&self) -> Vec<HttpRequest> {
             self.sent.lock().unwrap().clone()
         }
+
+        fn files(&self) -> Vec<FileBody> {
+            self.files.lock().unwrap().clone()
+        }
     }
 
     impl HttpTransport for FakeHttp {
         fn send(&self, request: &HttpRequest) -> Result<HttpResponse, YoutubeError> {
             self.sent.lock().unwrap().push(request.clone());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| YoutubeError::Network("no canned reply left".into()))
+        }
+
+        /// No sockets in tests: the file body is recorded and the transfer is
+        /// pretended to be instantaneous.
+        fn send_file(
+            &self,
+            request: &HttpRequest,
+            body: &FileBody,
+            progress: &mut dyn FnMut(u64),
+        ) -> Result<HttpResponse, YoutubeError> {
+            self.sent.lock().unwrap().push(request.clone());
+            self.files.lock().unwrap().push(body.clone());
+            progress(0);
+            progress(body.len);
             self.replies
                 .lock()
                 .unwrap()
@@ -2131,5 +2624,301 @@ mod tests {
             error.message(),
             "YouTube refused the call (500): backend error"
         );
+    }
+
+    // ---- resumable upload (ticket 03) -------------------------------------
+
+    use std::path::PathBuf;
+
+    fn token_reply() -> HttpResponse {
+        response(200, r#"{"access_token":"ya29.access","expires_in":3600}"#)
+    }
+
+    fn created_reply(body: &str) -> HttpResponse {
+        HttpResponse {
+            status: 201,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn session_reply(uri: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![("Location".into(), uri.to_string())],
+            body: Vec::new(),
+        }
+    }
+
+    fn metadata() -> UploadMetadata {
+        UploadMetadata {
+            title: "Palencia 2-1 León · J5 · Masculina".into(),
+            description: String::new(),
+            category_id: DEFAULT_CATEGORY_ID.into(),
+        }
+    }
+
+    /// A file on disk to stream, cleaned up first so a rerun starts fresh.
+    fn video_file(name: &str, bytes: usize) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("vc-upload-{}-{name}.mp4", std::process::id()));
+        std::fs::write(&path, vec![0x41u8; bytes]).unwrap();
+        path
+    }
+
+    fn categories_cache(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("vc-category-{}-{name}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn the_initiation_request_asks_for_a_private_resumable_upload() {
+        let request = init_upload_request(&metadata(), 4_294_967_296);
+
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.url,
+            "https://www.googleapis.com/upload/youtube/v3/videos\
+             ?uploadType=resumable&part=snippet,status&notifySubscribers=false"
+        );
+        assert_eq!(param(&request, "uploadType").as_deref(), Some("resumable"));
+        assert_eq!(param(&request, "part").as_deref(), Some("snippet,status"));
+        assert_eq!(
+            param(&request, "notifySubscribers").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            request.header("X-Upload-Content-Length"),
+            Some("4294967296")
+        );
+        assert_eq!(request.header("X-Upload-Content-Type"), Some("video/mp4"));
+
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["snippet"]["title"],
+            "Palencia 2-1 León · J5 · Masculina"
+        );
+        assert_eq!(body["snippet"]["categoryId"], DEFAULT_CATEGORY_ID);
+        // Never omitted: the default is `public`.
+        assert_eq!(body["status"]["privacyStatus"], "private");
+        assert!(body["snippet"]["description"].is_null());
+    }
+
+    #[test]
+    fn a_typed_description_travels_with_the_insert_body() {
+        let request = init_upload_request(
+            &UploadMetadata {
+                description: "Jornada 5 · Masculina · 12/04/2026".into(),
+                ..metadata()
+            },
+            10,
+        );
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["snippet"]["description"],
+            "Jornada 5 · Masculina · 12/04/2026"
+        );
+    }
+
+    #[test]
+    fn the_session_uri_comes_from_the_location_header() {
+        let accepted = HttpResponse {
+            status: 200,
+            headers: vec![("location".into(), "https://upload.example/abc".into())],
+            body: Vec::new(),
+        };
+        assert_eq!(
+            session_uri(&accepted).unwrap(),
+            "https://upload.example/abc"
+        );
+
+        let error = session_uri(&response(200, "{}")).unwrap_err();
+        assert!(error.message().contains("Location"), "{error}");
+    }
+
+    #[test]
+    fn a_308_range_header_names_the_next_byte_to_send() {
+        let partial = HttpResponse {
+            status: 308,
+            headers: vec![("Range".into(), "bytes=0-1234".into())],
+            body: Vec::new(),
+        };
+        assert_eq!(resume_offset(&partial), Some(1235));
+        assert_eq!(resume_offset(&response(308, "")), None);
+    }
+
+    #[test]
+    fn a_201_reply_yields_the_video_id() {
+        let created = created_reply(r#"{"kind":"youtube#video","id":"dQw4w9WgXcQ"}"#);
+        assert_eq!(uploaded_video_id(&created).unwrap(), "dQw4w9WgXcQ");
+        assert!(uploaded_video_id(&created_reply("{}")).is_err());
+    }
+
+    #[test]
+    fn a_transfer_introduces_itself_then_streams_the_file_to_the_session_uri() {
+        let path = video_file("stream", 4096);
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            session_reply("https://upload.example/session/abc"),
+            created_reply(r#"{"id":"vid-1"}"#),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+        let mut events = Vec::new();
+
+        let outcome = upload_video(&mut session, &path, &metadata(), &cancel, &mut |event| {
+            events.push(event)
+        })
+        .unwrap();
+
+        assert_eq!(outcome.video_id, "vid-1");
+        assert_eq!(outcome.session_uri, "https://upload.example/session/abc");
+        assert_eq!(
+            events,
+            vec![
+                UploadEvent::Session("https://upload.example/session/abc".into()),
+                UploadEvent::Progress {
+                    sent: 0,
+                    total: 4096
+                },
+                UploadEvent::Progress {
+                    sent: 4096,
+                    total: 4096
+                },
+            ]
+        );
+
+        let sent = session.http.sent();
+        let initiation = &sent[1];
+        assert_eq!(initiation.method, "POST");
+        assert_eq!(
+            initiation.header("Authorization"),
+            Some("Bearer ya29.access")
+        );
+
+        let put = &sent[2];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.url, "https://upload.example/session/abc");
+        assert_eq!(put.header("Content-Length"), Some("4096"));
+        assert_eq!(put.header("Content-Range"), Some("bytes 0-4095/4096"));
+        assert_eq!(put.header("Authorization"), Some("Bearer ya29.access"));
+
+        let files = session.http.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
+        assert_eq!(files[0].offset, 0);
+        assert_eq!(files[0].len, 4096);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_4xx_on_initiation_keeps_googles_message() {
+        let path = video_file("refused", 16);
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(
+                403,
+                r#"{"error":{"code":403,"message":"The request cannot be completed because you have exceeded your quota.","errors":[{"reason":"quotaExceeded","message":"quota"}]}}"#,
+            ),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+
+        let error =
+            upload_video(&mut session, &path, &metadata(), &cancel, &mut |_| {}).unwrap_err();
+
+        let message = error.message();
+        assert!(message.contains("exceeded your quota"), "{message}");
+        assert!(message.contains("quotaExceeded"), "{message}");
+        assert!(message.contains("403"), "{message}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cancelled_transfer_sends_nothing() {
+        let path = video_file("cancelled", 16);
+        let mut session = session(FakeHttp::new(Vec::new()), FakeStore::with("1//refresh"));
+        let cancel = cancel_flag();
+        super::cancel(&cancel);
+
+        let error =
+            upload_video(&mut session, &path, &metadata(), &cancel, &mut |_| {}).unwrap_err();
+
+        assert_eq!(error, YoutubeError::Cancelled);
+        assert!(session.http.sent().is_empty());
+        // The local file is untouched: cancelling never deletes anything.
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_category_id_is_read_from_the_cache_without_a_call() {
+        let cache = categories_cache("cached");
+        write_cached_category(&cache, "22");
+        assert_eq!(read_cached_category(&cache).as_deref(), Some("22"));
+
+        let mut session = session(FakeHttp::new(Vec::new()), FakeStore::with("1//refresh"));
+        assert_eq!(resolve_category_id(&mut session, &cache), "22");
+        assert!(session.http.sent().is_empty());
+        let _ = std::fs::remove_file(&cache);
+    }
+
+    #[test]
+    fn a_missing_cache_resolves_sports_once_and_remembers_it() {
+        let cache = categories_cache("fresh");
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(
+                200,
+                r#"{"items":[{"id":"10","snippet":{"title":"Music"}},{"id":"17","snippet":{"title":"Sports"}}]}"#,
+            ),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+
+        assert_eq!(resolve_category_id(&mut session, &cache), "17");
+        assert_eq!(read_cached_category(&cache).as_deref(), Some("17"));
+        let call = &session.http.sent()[1];
+        assert_eq!(call.method, "GET");
+        assert_eq!(
+            call.url,
+            "https://www.googleapis.com/youtube/v3/videoCategories?part=snippet&regionCode=ES"
+        );
+
+        // Second run: cached, so no network at all.
+        assert_eq!(resolve_category_id(&mut session, &cache), "17");
+        assert_eq!(session.http.sent().len(), 2);
+        let _ = std::fs::remove_file(&cache);
+    }
+
+    #[test]
+    fn a_failing_category_call_falls_back_to_the_documented_default() {
+        let cache = categories_cache("broken");
+        let http = FakeHttp::new(vec![
+            token_reply(),
+            response(403, r#"{"error":{"message":"quota"}}"#),
+        ]);
+        let mut session = session(http, FakeStore::with("1//refresh"));
+
+        assert_eq!(
+            resolve_category_id(&mut session, &cache),
+            DEFAULT_CATEGORY_ID
+        );
+        assert_eq!(DEFAULT_CATEGORY_ID, "17");
+        // Nothing half-baked is cached, so the next launch asks again.
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    fn the_sports_category_is_recognised_in_english_and_spanish() {
+        let items = serde_json::json!({
+            "items": [
+                {"id": "10", "snippet": {"title": "Music"}},
+                {"id": "23", "snippet": {"title": "Deportes"}},
+            ]
+        });
+        assert_eq!(parse_category_id(&items).as_deref(), Some("23"));
+        assert_eq!(parse_category_id(&serde_json::json!({"items": []})), None);
     }
 }
