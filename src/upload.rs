@@ -146,6 +146,215 @@ impl UploadForm {
 }
 
 // ---------------------------------------------------------------------------
+// Playlist picker (ticket 05)
+// ---------------------------------------------------------------------------
+
+/// Where the picker remembers the editor's last choice, so reopening the screen
+/// preselects it.
+pub(crate) const PLAYLIST_CHOICE_FILE: &str = "youtube-playlist-choice.json";
+
+/// `~/Library/Application Support/Video Cropper/youtube-playlist-choice.json`.
+pub(crate) fn playlist_choice_path() -> PathBuf {
+    youtube::support_dir().join(PLAYLIST_CHOICE_FILE)
+}
+
+/// The editor's playlist choice.
+///
+/// `NoPlaylist` is a real choice, not the absence of one: picking it is sticky,
+/// and it skips `playlistItems.insert` rather than filing the video somewhere
+/// the editor did not ask for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlaylistChoice {
+    #[default]
+    NoPlaylist,
+    Id(String),
+}
+
+impl PlaylistChoice {
+    /// What the row reads. Titles for playlists, a sentence for "none".
+    pub(crate) fn label(&self, picker: &PlaylistPicker) -> String {
+        match self {
+            PlaylistChoice::NoPlaylist => "No playlist".to_string(),
+            PlaylistChoice::Id(id) => picker
+                .playlists
+                .iter()
+                .find(|playlist| &playlist.id == id)
+                .map(|playlist| playlist.title.clone())
+                // A remembered playlist that a Refresh removed still shows
+                // something the editor can recognise, never a raw id.
+                .unwrap_or_else(|| "Playlist no longer on this channel".to_string()),
+        }
+    }
+}
+
+/// Read the remembered choice. `None` means nothing was ever chosen (a fresh
+/// install), which is distinct from a remembered **No playlist**.
+pub(crate) fn read_playlist_choice(path: &Path) -> Option<PlaylistChoice> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // A file without the key never recorded a choice; an explicit `null` records
+    // "No playlist".
+    let value = json.get("playlistId")?;
+    match value.as_str().map(str::trim) {
+        Some(id) if !id.is_empty() => Some(PlaylistChoice::Id(id.to_string())),
+        _ => Some(PlaylistChoice::NoPlaylist),
+    }
+}
+
+/// Remember the choice. A failure costs one preselection next launch, so it
+/// never fails the screen.
+pub(crate) fn write_playlist_choice(path: &Path, choice: Option<&PlaylistChoice>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = match choice {
+        Some(PlaylistChoice::Id(id)) => serde_json::json!({ "playlistId": id }),
+        Some(PlaylistChoice::NoPlaylist) | None => serde_json::json!({ "playlistId": null }),
+    };
+    let _ = std::fs::write(path, body.to_string());
+}
+
+/// How the picker's list stands, so the panel can say "loading", show titles, or
+/// show the reason the last Refresh failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlaylistStatus {
+    /// Nothing has been loaded yet.
+    #[default]
+    Idle,
+    Loading,
+    /// The titles are on screen; `error` is set when the network failed and the
+    /// cache answered instead.
+    Ready {
+        error: Option<String>,
+    },
+    /// Nothing to show, and why.
+    Failed {
+        message: String,
+    },
+}
+
+/// The playlist part of the upload screen: the options, the choice, and the
+/// state of the last load. Plain data, so the selection rules are testable
+/// without a window.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlaylistPicker {
+    pub(crate) playlists: Vec<youtube::Playlist>,
+    pub(crate) choice: PlaylistChoice,
+    pub(crate) status: PlaylistStatus,
+    /// Whether the editor (or a remembered choice) has decided. A load never
+    /// overrides a decision, which is what makes "No playlist" sticky.
+    decided: bool,
+    /// A remembered playlist was in no list this load returned.
+    stale_choice: bool,
+}
+
+impl PlaylistPicker {
+    /// Take a load, and preselect: the current choice when it still exists,
+    /// otherwise the remembered one, otherwise "No playlist".
+    ///
+    /// A remembered playlist that the new list does not contain is gone, so the
+    /// picker falls back to "No playlist" — and says so, because a silent swap
+    /// is how a video ends up in no playlist at all.
+    pub(crate) fn apply_load(
+        &mut self,
+        load: youtube::PlaylistLoad,
+        remembered: Option<PlaylistChoice>,
+    ) {
+        self.playlists = load.playlists;
+        let remembered = remembered.unwrap_or_default();
+        self.stale_choice = false;
+        if self.decided && self.contains(&self.choice) {
+            // The editor's choice survives a Refresh.
+        } else if self.contains(&remembered) {
+            self.choice = remembered;
+            self.decided = true;
+        } else {
+            self.stale_choice = matches!(remembered, PlaylistChoice::Id(_));
+            self.choice = PlaylistChoice::NoPlaylist;
+            self.decided = true;
+        }
+        self.status = match (&self.playlists.is_empty(), load.error) {
+            (true, Some(message)) => PlaylistStatus::Failed { message },
+            (_, error) => PlaylistStatus::Ready { error },
+        };
+    }
+
+    fn contains(&self, choice: &PlaylistChoice) -> bool {
+        match choice {
+            PlaylistChoice::NoPlaylist => true,
+            PlaylistChoice::Id(id) => self.playlists.iter().any(|playlist| &playlist.id == id),
+        }
+    }
+
+    /// Pick a playlist, or "No playlist". Returns whether anything changed.
+    pub(crate) fn choose(&mut self, choice: PlaylistChoice) -> bool {
+        if self.choice == choice && self.decided {
+            return false;
+        }
+        self.choice = choice;
+        self.decided = true;
+        self.stale_choice = false;
+        true
+    }
+
+    /// The id `playlistItems.insert` needs; `None` skips the step.
+    pub(crate) fn playlist_id(&self) -> Option<String> {
+        match &self.choice {
+            PlaylistChoice::NoPlaylist => None,
+            PlaylistChoice::Id(id) => Some(id.clone()),
+        }
+    }
+
+    /// What the row reads: a title, or "No playlist". Never an id.
+    pub(crate) fn label(&self) -> String {
+        self.choice.label(self)
+    }
+
+    /// The sentence under the picker: the load status, the reason the last
+    /// Refresh failed, or why the choice changed.
+    pub(crate) fn status_label(&self) -> String {
+        let stale = "The playlist chosen last time is no longer on this channel, so \
+                     \"No playlist\" is selected.";
+        match &self.status {
+            PlaylistStatus::Idle => "Playlists load when the screen opens.".to_string(),
+            PlaylistStatus::Loading => "Loading playlists…".to_string(),
+            PlaylistStatus::Ready { error: None } if self.stale_choice => stale.to_string(),
+            PlaylistStatus::Ready { error: None } => {
+                if self.playlists.is_empty() {
+                    "This channel has no playlists yet.".to_string()
+                } else {
+                    format!(
+                        "{} {} loaded.",
+                        self.playlists.len(),
+                        if self.playlists.len() == 1 {
+                            "playlist"
+                        } else {
+                            "playlists"
+                        }
+                    )
+                }
+            }
+            PlaylistStatus::Ready { error: Some(error) } => {
+                format!("Showing the saved list. The last refresh failed: {error}")
+            }
+            PlaylistStatus::Failed { message } => {
+                format!("The playlists could not be loaded: {message} Press Refresh to try again.")
+            }
+        }
+    }
+
+    /// Whether the line needs the error colour: a failed load, a failed refresh
+    /// or a choice that is no longer on the channel.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.stale_choice
+            || matches!(
+                self.status,
+                PlaylistStatus::Failed { .. } | PlaylistStatus::Ready { error: Some(_) }
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Transfer state
 // ---------------------------------------------------------------------------
 
@@ -517,6 +726,44 @@ impl CropPreview {
         self.upload_form.focus = None;
         self.show_upload = true;
         self.refresh_youtube_status(cx);
+        // Cached titles first: opening the screen never waits on the network.
+        self.load_playlists(cx, false);
+    }
+
+    /// Load the picker's options. `refresh` is the editor's Refresh action, which
+    /// always goes to the network; otherwise the Application Support cache answers
+    /// and the one call only happens on a fresh install.
+    pub(crate) fn load_playlists(&mut self, cx: &mut Context<Self>, refresh: bool) {
+        if matches!(self.playlists.status, PlaylistStatus::Loading) {
+            return;
+        }
+        if !refresh && !self.playlists.playlists.is_empty() {
+            // Already on screen from this session; nothing to re-fetch.
+            return;
+        }
+        self.playlists.status = PlaylistStatus::Loading;
+        let auth = self.youtube.clone();
+        let cache = youtube::playlist_cache_path();
+        bg::run(
+            cx,
+            move || {
+                let mut session = youtube::lock(&auth);
+                youtube::load_playlists(&mut session, &cache, refresh)
+            },
+            |this, load, _cx| {
+                let remembered = read_playlist_choice(&playlist_choice_path());
+                this.playlists.apply_load(load, remembered);
+            },
+        );
+        cx.notify();
+    }
+
+    /// Remember the editor's pick, including **No playlist**, which is sticky:
+    /// the picker keeps saying "No playlist" and the insert step is skipped.
+    pub(crate) fn choose_playlist(&mut self, choice: PlaylistChoice) {
+        if self.playlists.choose(choice.clone()) {
+            write_playlist_choice(&playlist_choice_path(), Some(&choice));
+        }
     }
 
     /// One worker round-trip that answers "are we connected, and to which
@@ -640,6 +887,9 @@ impl CropPreview {
         // step instead of inventing an image.
         let cover = self.cover_path.clone();
         let local_path = path.clone();
+        // The picker's choice travels with the worker: `None` skips
+        // `playlistItems.insert` entirely ("No playlist" is a real choice).
+        let playlist_id = self.playlists.playlist_id();
         let auth = self.youtube.clone();
         self.upload = Some(UploadState::starting(total));
 
@@ -688,7 +938,10 @@ impl CropPreview {
                         // transfer, only a retry of one cheap call.
                         state.finalize(outcome.video_id.clone());
                         report(state.clone());
-                        let plan = youtube::FinalizePlan::default();
+                        let plan = youtube::FinalizePlan {
+                            applied: Vec::new(),
+                            playlist_id: playlist_id.clone(),
+                        };
                         let mut on_step = |event: youtube::FinalizeEvent| {
                             state.finalize_event(&event);
                             report(state.clone());
@@ -743,8 +996,7 @@ impl CropPreview {
         };
         let plan = youtube::FinalizePlan {
             applied: state.applied_steps(),
-            // Ticket 05 hands the picker's choice to the same worker here.
-            playlist_id: None,
+            playlist_id: self.playlists.playlist_id(),
         };
         let cover = self.cover_path.clone();
         let auth = self.youtube.clone();
@@ -887,20 +1139,7 @@ impl CropPreview {
                 px(96.0),
                 focus == Some(UploadField::Description),
             ))
-            .child(
-                widgets::panel()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(widgets::stat_row("Playlist", "—".into()))
-                    .child(widgets::stat_row("Visibility", "Oculto (unlisted)".into()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Playlists load once the upload steps land."),
-                    ),
-            );
+            .child(playlist_panel(&self.playlists, cx));
 
         let upload_state = self.upload.clone();
         let running = upload_state
@@ -1024,6 +1263,90 @@ const ERROR_TEXT: u32 = 0xf87171;
 
 /// The YouTube connection row: sign in, waiting, connected, or the reason the
 /// last attempt failed. Sits inside the upload card, above the metadata fields.
+/// The playlist part of the screen: the channel's titles as chips, **No
+/// playlist** as a first-class choice, and a Refresh that re-fetches the list.
+/// Titles only: an id is never something the editor should have to read.
+fn playlist_panel(picker: &PlaylistPicker, cx: &mut Context<CropPreview>) -> AnyElement {
+    let mut chips = div().flex().flex_wrap().gap_1().child(playlist_chip(
+        "No playlist".to_string(),
+        matches!(picker.choice, PlaylistChoice::NoPlaylist),
+        "upload-playlist-none".into(),
+        PlaylistChoice::NoPlaylist,
+        cx,
+    ));
+    for (index, playlist) in picker.playlists.iter().enumerate() {
+        let selected = picker.choice == PlaylistChoice::Id(playlist.id.clone());
+        chips = chips.child(playlist_chip(
+            playlist.title.clone(),
+            selected,
+            ("upload-playlist", index).into(),
+            PlaylistChoice::Id(playlist.id.clone()),
+            cx,
+        ));
+    }
+
+    widgets::panel()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(widgets::section_label("Playlist"))
+                .child(widgets::button_cx(
+                    cx,
+                    "Refresh",
+                    "upload-playlist-refresh",
+                    |this, _event, cx| this.load_playlists(cx, true),
+                )),
+        )
+        .child(chips)
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(if picker.is_failed() {
+                    ERROR_TEXT
+                } else {
+                    MUTED
+                }))
+                .child(picker.status_label()),
+        )
+        .child(widgets::stat_row("Selected", picker.label()))
+        .child(widgets::stat_row("Visibility", "Oculto (unlisted)".into()))
+        .into_any_element()
+}
+
+/// One selectable playlist. The selected chip is the accent colour, so the
+/// choice reads at a glance and "No playlist" looks like what it is: a choice.
+fn playlist_chip(
+    label: String,
+    selected: bool,
+    id: gpui::ElementId,
+    choice: PlaylistChoice,
+    cx: &mut Context<CropPreview>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .bg(rgb(if selected { ACCENT } else { PANEL_ALT }))
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { BORDER }))
+        .rounded_sm()
+        .text_xs()
+        .text_color(rgb(if selected { 0xffffff } else { TEXT }))
+        .cursor_pointer()
+        .hover(|style| style.border_color(rgb(ACCENT)))
+        .child(label)
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.choose_playlist(choice.clone());
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
 fn auth_panel(state: Option<&AuthState>, cx: &mut Context<CropPreview>) -> AnyElement {
     let mut panel = widgets::panel()
         .flex()
@@ -1642,5 +1965,196 @@ mod tests {
         assert!(!state.can_retry_finalize());
         assert!(state.watch_url().is_none());
         assert!(state.studio_url().is_none());
+    }
+
+    // ---- playlist picker (ticket 05) --------------------------------------
+
+    fn playlist(id: &str, title: &str) -> youtube::Playlist {
+        youtube::Playlist {
+            id: id.into(),
+            title: title.into(),
+        }
+    }
+
+    fn loaded(playlists: Vec<youtube::Playlist>, error: Option<&str>) -> youtube::PlaylistLoad {
+        youtube::PlaylistLoad {
+            playlists,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn choice_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vc-playlist-choice-{}-{name}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn the_remembered_playlist_is_preselected_by_its_title() {
+        let mut picker = PlaylistPicker::default();
+        picker.apply_load(
+            loaded(
+                vec![playlist("PL1", "Primer equipo"), playlist("PL2", "Juvenil")],
+                None,
+            ),
+            Some(PlaylistChoice::Id("PL2".into())),
+        );
+
+        assert_eq!(picker.playlist_id().as_deref(), Some("PL2"));
+        // The screen shows the title, never the id.
+        assert_eq!(picker.label(), "Juvenil");
+        assert!(!picker.label().contains("PL2"));
+        assert_eq!(picker.status_label(), "2 playlists loaded.");
+    }
+
+    #[test]
+    fn no_playlist_is_the_default_and_a_sticky_choice() {
+        let mut picker = PlaylistPicker::default();
+        assert_eq!(picker.playlist_id(), None);
+        assert_eq!(picker.label(), "No playlist");
+
+        picker.apply_load(
+            loaded(vec![playlist("PL1", "Primer equipo")], None),
+            Some(PlaylistChoice::Id("PL1".into())),
+        );
+        assert_eq!(picker.playlist_id().as_deref(), Some("PL1"));
+
+        // Picking "No playlist" wins over the remembered playlist, and a later
+        // load (a Refresh) does not undo it.
+        assert!(picker.choose(PlaylistChoice::NoPlaylist));
+        assert_eq!(picker.playlist_id(), None);
+        assert_eq!(picker.label(), "No playlist");
+        picker.apply_load(
+            loaded(vec![playlist("PL1", "Primer equipo")], None),
+            Some(PlaylistChoice::Id("PL1".into())),
+        );
+        assert_eq!(picker.playlist_id(), None, "No playlist is sticky");
+        // Re-picking the same choice is not a change.
+        assert!(!picker.choose(PlaylistChoice::NoPlaylist));
+    }
+
+    #[test]
+    fn a_remembered_playlist_that_is_gone_falls_back_readably() {
+        let mut picker = PlaylistPicker::default();
+        picker.apply_load(
+            loaded(vec![playlist("PL1", "Primer equipo")], None),
+            Some(PlaylistChoice::Id("PLgone".into())),
+        );
+
+        assert_eq!(picker.playlist_id(), None);
+        assert_eq!(picker.label(), "No playlist");
+        // Not a silent swap: the line says why the choice changed.
+        assert_eq!(
+            picker.status_label(),
+            "The playlist chosen last time is no longer on this channel, so \"No playlist\" \
+             is selected."
+        );
+        assert!(picker.is_failed());
+    }
+
+    #[test]
+    fn a_refresh_that_failed_keeps_the_titles_and_says_so() {
+        let mut picker = PlaylistPicker::default();
+        picker.apply_load(
+            loaded(
+                vec![playlist("PL1", "Primer equipo")],
+                Some("Could not reach YouTube: offline"),
+            ),
+            None,
+        );
+
+        assert_eq!(picker.playlist_id(), None);
+        assert_eq!(picker.playlists.len(), 1);
+        assert!(picker.is_failed());
+        assert!(picker.status_label().contains("offline"));
+
+        // Nothing at all: the empty state names the failure and the fix.
+        let mut empty = PlaylistPicker::default();
+        empty.apply_load(loaded(vec![], Some("quota exceeded")), None);
+        assert!(empty.status_label().contains("quota exceeded"));
+        assert!(empty.status_label().contains("Refresh"));
+    }
+
+    #[test]
+    fn the_last_choice_is_remembered_including_no_playlist() {
+        let path = choice_file("round-trip");
+        assert_eq!(
+            read_playlist_choice(&path),
+            None,
+            "a fresh install has none"
+        );
+
+        write_playlist_choice(&path, Some(&PlaylistChoice::Id("PL9".into())));
+        assert_eq!(
+            read_playlist_choice(&path),
+            Some(PlaylistChoice::Id("PL9".into()))
+        );
+
+        write_playlist_choice(&path, Some(&PlaylistChoice::NoPlaylist));
+        assert_eq!(
+            read_playlist_choice(&path),
+            Some(PlaylistChoice::NoPlaylist),
+            "an explicit \"No playlist\" is memory, not an empty file"
+        );
+
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_playlist_choice(&path), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_playlist_step_is_last_and_skipped_without_a_choice() {
+        assert_eq!(
+            youtube::FINALIZE_ORDER.last(),
+            Some(&FinalizeStep::Playlist),
+            "the playlist is filed after the thumbnail"
+        );
+
+        let mut state = finalized();
+        assert_eq!(
+            state
+                .steps
+                .iter()
+                .map(|entry| entry.step)
+                .collect::<Vec<_>>(),
+            youtube::FINALIZE_ORDER.to_vec()
+        );
+
+        // No playlist chosen: the step is skipped, not failed.
+        state.finalize_event(&FinalizeEvent::Skipped(FinalizeStep::Playlist));
+        assert_eq!(state.steps[2].state, StepState::Skipped);
+        assert!(state.failed_step.is_none());
+        assert!(!state.can_retry_finalize());
+    }
+
+    #[test]
+    fn a_stale_playlist_keeps_the_video_and_offers_the_retry() {
+        let mut state = finalized();
+        state.finalize_event(&FinalizeEvent::Applied(FinalizeStep::Metadata));
+        state.finalize_event(&FinalizeEvent::Applied(FinalizeStep::Thumbnail));
+        let message = "That playlist is no longer on this channel, so the video was not filed \
+                       into it. The upload itself worked — press Refresh in the playlist picker, \
+                       choose another playlist and use Retry finalize. [404]"
+            .to_string();
+        state.finalize_event(&FinalizeEvent::Failed {
+            step: FinalizeStep::Playlist,
+            message: message.clone(),
+        });
+        state.finalize_failed(FinalizeStep::Playlist, message.clone());
+
+        assert_eq!(state.phase, UploadPhase::Failed);
+        // The bytes and the video are untouched: the retry is one cheap call.
+        assert_eq!(state.bytes_sent, state.bytes_total);
+        assert_eq!(state.video_id.as_deref(), Some("vid-1"));
+        assert_eq!(state.retry_step(), Some(FinalizeStep::Playlist));
+        assert_eq!(
+            state.applied_steps(),
+            vec![FinalizeStep::Metadata, FinalizeStep::Thumbnail]
+        );
+        let shown = state.error.as_deref().unwrap_or_default();
+        assert!(shown.contains("Refresh"), "{shown}");
     }
 }
