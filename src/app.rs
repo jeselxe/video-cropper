@@ -39,6 +39,7 @@ pub(crate) struct CropPreview {
     pub(crate) concat_selected: usize,
     pub(crate) concat_status: String,
     pub(crate) concat_exporting: bool,
+    pub(crate) concat_output: Option<PathBuf>,
     pub(crate) concat_export: Arc<Mutex<ExportState>>,
     pub(crate) cover_teams: Vec<CoverTeam>,
     pub(crate) cover_backgrounds: Vec<String>,
@@ -58,6 +59,8 @@ pub(crate) struct CropPreview {
     pub(crate) cover_date_picker: bool,
     pub(crate) cover_calendar_month: chrono::NaiveDate,
     pub(crate) cover_edit_field: Option<u8>,
+    pub(crate) show_upload: bool,
+    pub(crate) upload_form: crate::upload::UploadForm,
     pub(crate) show_shortcuts: bool,
 }
 
@@ -109,6 +112,7 @@ impl CropPreview {
             concat_selected: 0,
             concat_status: "No clips".into(),
             concat_exporting: false,
+            concat_output: None,
             concat_export: Arc::new(Mutex::new(ExportState::default())),
             cover_teams,
             cover_backgrounds,
@@ -131,6 +135,8 @@ impl CropPreview {
                 .with_day(1)
                 .unwrap_or_else(|| chrono::Local::now().date_naive()),
             cover_edit_field: None,
+            show_upload: false,
+            upload_form: crate::upload::UploadForm::default(),
             show_shortcuts: false,
         }
     }
@@ -147,7 +153,9 @@ impl gpui::Render for CropPreview {
             Tool::Concat => self.render_concat(cx),
             Tool::Cover => self.render_cover(cx),
         };
-        let overlay: gpui::AnyElement = if self.show_shortcuts {
+        let overlay: gpui::AnyElement = if self.show_upload {
+            self.render_upload(cx)
+        } else if self.show_shortcuts {
             self.render_shortcuts(cx)
         } else if self.cover_team_menu.is_some() {
             self.render_team_picker(cx)

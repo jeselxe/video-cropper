@@ -35,6 +35,7 @@ pub(crate) enum Command {
     ToggleStrict,
     SwapTeams,
     GenerateCover,
+    OpenUpload,
     ToggleHelp,
 }
 
@@ -217,6 +218,12 @@ const BINDINGS: &[Bind] = &[
         command: Command::GenerateCover,
     },
     Bind {
+        key: "u",
+        primary: true,
+        shift: false,
+        command: Command::OpenUpload,
+    },
+    Bind {
         key: "/",
         primary: false,
         shift: true,
@@ -250,7 +257,7 @@ pub(crate) fn hint(tool: Tool) -> &'static str {
             "Space preview · F frame · I / O set in·out · ←/→ seek · ⌘E export · ? shortcuts"
         }
         Tool::Concat => {
-            "⌘O add clips · ←/→ reorder · ↑/↓ select · ⌫ remove · ⌘E export · ? shortcuts"
+            "⌘O add clips · ←/→ reorder · ↑/↓ select · ⌫ remove · ⌘E export · ⌘U upload · ? shortcuts"
         }
         Tool::Cover => "B background · S swap sides · T strict · G generate cover · ? shortcuts",
     }
@@ -383,6 +390,10 @@ const CONCAT_SHEET: &[SheetEntry] = &[
         command: Command::Export,
         label: "Export the sequence",
     },
+    SheetEntry {
+        command: Command::OpenUpload,
+        label: "Upload the exported sequence to YouTube",
+    },
 ];
 
 const COVER_SHEET: &[SheetEntry] = &[
@@ -502,11 +513,15 @@ impl CropPreview {
                 let had_overlay = self.cover_team_menu.is_some()
                     || self.cover_date_picker
                     || self.cover_edit_field.is_some()
+                    || self.show_upload
                     || self.show_shortcuts;
                 self.cover_team_menu = None;
                 self.cover_date_picker = false;
                 self.cover_edit_field = None;
                 self.show_shortcuts = false;
+                if self.show_upload {
+                    self.close_upload();
+                }
                 had_overlay
             }
 
@@ -710,6 +725,14 @@ impl CropPreview {
                     return false;
                 }
                 self.cover_generate(cx);
+                true
+            }
+
+            Command::OpenUpload => {
+                if self.active_tool != Tool::Concat || self.concat_output.is_none() {
+                    return false;
+                }
+                self.open_upload();
                 true
             }
 

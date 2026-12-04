@@ -123,6 +123,7 @@ impl CropPreview {
         if paths.is_empty() {
             return;
         }
+        self.invalidate_concat_output();
         for path in &paths {
             self.concat_files.push(path.clone());
             self.concat_durations.push(0.0);
@@ -163,6 +164,7 @@ impl CropPreview {
             self.concat_files.swap(i, j);
             self.concat_durations.swap(i, j);
             self.concat_selected = j;
+            self.invalidate_concat_output();
         }
     }
 
@@ -175,6 +177,13 @@ impl CropPreview {
         self.concat_durations.remove(i);
         self.concat_selected = i.saturating_sub(1);
         self.concat_status = format!("{} clip(s)", self.concat_files.len());
+        self.invalidate_concat_output();
+    }
+
+    /// A finished export belongs to the sequence that produced it. Any edit to
+    /// that sequence stales the file, so the upload screen must not offer it.
+    fn invalidate_concat_output(&mut self) {
+        self.concat_output = None;
     }
 
     pub(crate) fn pick_concat_export_path(&mut self, cx: &mut Context<Self>) {
@@ -230,6 +239,7 @@ impl CropPreview {
         }
 
         self.concat_exporting = true;
+        self.concat_output = None;
         self.concat_status = "Concatenating…".into();
 
         // Never block the UI thread on ffmpeg: hand the work to a worker thread
@@ -246,6 +256,7 @@ impl CropPreview {
         }
 
         let out_arg = out.clone();
+        let saved_path = out.clone();
         let out_label = out.display().to_string();
         bg::run_streaming(
             cx,
@@ -260,6 +271,9 @@ impl CropPreview {
                     }
                     None => format!("Concatenating… {:.1}s", state.current_time),
                 };
+                if state.done && state.error.is_none() {
+                    this.concat_output = Some(saved_path.clone());
+                }
                 if let Ok(mut shared) = this.concat_export.lock() {
                     *shared = state;
                 }
@@ -480,6 +494,50 @@ impl CropPreview {
                         if exporting {
                             export_panel = export_panel
                                 .child(widgets::progress_bar(self.concat_export.clone()));
+                        }
+                        let has_output = self.concat_output.is_some();
+                        if has_output {
+                            export_panel = export_panel
+                                .child(
+                                    div()
+                                        .id("concat-upload")
+                                        .h(px(36.0))
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgb(PANEL_ALT))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .rounded_sm()
+                                        .text_color(rgb(TEXT))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgb(0x262b32))
+                                                .border_color(rgb(ACCENT))
+                                                .text_color(rgb(0xffffff))
+                                        })
+                                        .child("Upload to YouTube")
+                                        .on_click(cx.listener(
+                                            |this, _event: &ClickEvent, _window, cx| {
+                                                this.open_upload();
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Opens the upload screen (⌘U)."),
+                                );
+                        } else {
+                            export_panel = export_panel.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Export the sequence to enable upload."),
+                            );
                         }
                         export_panel.child(
                             div()
