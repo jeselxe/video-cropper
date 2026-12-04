@@ -61,6 +61,9 @@ pub(crate) struct CropPreview {
     pub(crate) cover_edit_field: Option<u8>,
     pub(crate) show_upload: bool,
     pub(crate) upload_form: crate::upload::UploadForm,
+    /// The playlist picker: the channel's titles, the choice and the last load's
+    /// state. Cached in Application Support, so opening the screen is offline-safe.
+    pub(crate) playlists: crate::upload::PlaylistPicker,
     /// Transfer state as the worker last published it; `None` until the first
     /// Start (or cancel/failure) — the screen shows no transfer block then.
     pub(crate) upload: Option<crate::upload::UploadState>,
@@ -148,6 +151,7 @@ impl CropPreview {
             cover_edit_field: None,
             show_upload: false,
             upload_form: crate::upload::UploadForm::default(),
+            playlists: crate::upload::PlaylistPicker::default(),
             upload: None,
             upload_cancel: crate::youtube::cancel_flag(),
             youtube_auth: None,
