@@ -19,6 +19,9 @@ Requirements:
 - `ffmpeg`, `ffprobe` and `ffplay` on `PATH`
 - **Cover tab only:** `pipenv` plus the renderer in `cover-generator/`
   (it installs Pillow into its own venv on first use)
+- **Upload only:** your own Google OAuth client JSON at
+  `~/Library/Application Support/Video Cropper/youtube-client.json` (see
+  [YouTube upload](#youtube-upload))
 
 ## Packaging a macOS app
 
@@ -67,7 +70,7 @@ Two runtime differences from `cargo run`:
 | Tab | What it does |
 | --- | --- |
 | **Crop & Trim** | Open a video, scrub the timeline, drag the crop box, set In/Out, play the selected range in the app with sound and a Full/Fast quality toggle (`ffplay` remains a fallback), then export a cropped clip with `libx264`. |
-| **Concat** | Add clips, reorder them, preview the sequence as a clip strip, then stream-copy concatenate (`-c copy`). |
+| **Concat** | Add clips, reorder them, preview the sequence as a clip strip, then stream-copy concatenate (`-c copy`) — and upload the finished file to YouTube without leaving the app. |
 | **Cover** | Pick teams, scores, matchday, date, competition and a background, then render a 1280×720 cover through the Python renderer. |
 
 Everything that shells out runs on a worker thread and reports back through the
@@ -88,6 +91,35 @@ The Crop & Trim preview is a real player backed by the headless engine in
   in the system temp directory and reused until the source, crop or range
   changes.
 
+## YouTube upload
+
+A finished concat becomes uploadable from inside the app: **Upload to YouTube**
+in the Concat Export panel (or <kbd>⌘</kbd><kbd>U</kbd>) opens a screen
+pre-filled from the Cover tab — the rendered cover as the thumbnail, a
+`HOME 2-1 AWAY · J{ n} · {competition}` title, a description skeleton and the
+match date.
+
+- **Visibility** is **Oculto (unlisted)** by default, `private` as the other
+  choice. There is no `public`: publishing stays a deliberate action in Studio.
+- **Playlist** lists the channel's existing playlists by title, remembers the
+  last choice and always offers **No playlist**. The list comes from a cache, so
+  opening the screen never touches the network; **Refresh** is the only call.
+- **Start upload** transfers on a worker thread with bytes, percentage and an
+  ETA, so the title and description stay editable while the file moves. The
+  insert is always `private`; the chosen visibility, the thumbnail and the
+  playlist are applied in one finalize step once YouTube returns the video id.
+- A failure keeps the uploaded video and offers **Retry finalize** (only the
+  cheap calls are repeated). A dropped connection, or a quit mid-transfer or
+  mid-finalize, is picked up on the next launch: **Resume upload** continues
+  the same session, **Retry finalize** finishes the details.
+- The Done state shows the watch URL, the Studio link and the local file.
+
+Nothing credential-shaped is written by the app: the refresh token lives in the
+macOS Keychain (service `com.jesusgallego.video-cropper`, account `youtube`) and
+the OAuth client file is one you save yourself. Use a **Personal**-mode client:
+it authorises only the Google account that created the project, which is what a
+local tool wants. See `docs/youtube-delivery.md` for the API notes behind it.
+
 ## Keyboard shortcuts
 
 Press <kbd>?</kbd> anywhere to open the built-in cheat sheet; it is generated
@@ -105,6 +137,7 @@ shows what is actually bound.
 | <kbd>⌘</kbd><kbd>3</kbd> | Switch to **Cover** |
 | <kbd>⌘</kbd><kbd>O</kbd> | Open a video (Crop) / add clips (Concat) |
 | <kbd>⌘</kbd><kbd>E</kbd> | Export clip (Crop) / export sequence (Concat) / generate cover (Cover) |
+| <kbd>⌘</kbd><kbd>U</kbd> | Open the YouTube upload screen for the finished sequence (Concat) |
 
 On Windows and Linux <kbd>⌘</kbd> means <kbd>Ctrl</kbd> (`Modifiers::secondary`).
 
@@ -131,6 +164,7 @@ On Windows and Linux <kbd>⌘</kbd> means <kbd>Ctrl</kbd> (`Modifiers::secondary
 | <kbd>↑</kbd> / <kbd>↓</kbd> | Select the previous / next clip |
 | <kbd>⌫</kbd> or <kbd>⌦</kbd> | Remove the selected clip |
 | <kbd>⌘</kbd><kbd>E</kbd> | Export the sequence |
+| <kbd>⌘</kbd><kbd>U</kbd> | Upload the exported sequence to YouTube |
 
 ### Cover
 
@@ -161,6 +195,8 @@ src/
   crop.rs      Crop & Trim tab
   concat.rs    Concat tab, concat export with progress
   cover.rs     Cover tab, Python renderer bridge
+  youtube.rs   YouTube Data API client: OAuth, Keychain, resumable upload, finalize
+  upload.rs    Upload screen: prefill, playlist picker, transfer state, failure copy
   export.rs    ffmpeg clip export + shared -progress parsing
   model.rs     shared types and design tokens
   widgets.rs   buttons, panels, timeline, progress bar
