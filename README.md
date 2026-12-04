@@ -20,6 +20,48 @@ Requirements:
 - **Cover tab only:** `pipenv` plus the renderer in `cover-generator/`
   (it installs Pillow into its own venv on first use)
 
+## Packaging a macOS app
+
+`scripts/bundle-mac.sh` builds `Video Cropper.app` with
+[`cargo-bundle`](https://github.com/burtonageo/cargo-bundle) (>= 0.12, same tool
+Zed uses for `Zed.app`):
+
+```sh
+cargo install cargo-bundle --locked   # once
+scripts/bundle-mac.sh                 # release build, ad-hoc signed
+scripts/bundle-mac.sh -o              # ...and open it
+scripts/bundle-mac.sh -d              # debug build
+scripts/bundle-mac.sh -t aarch64-apple-darwin
+```
+
+The bundle lands in `target/release/bundle/osx/Video Cropper.app`. For a
+build that can leave this machine, sign with a Developer ID identity (hardened
+runtime + timestamp; notarization is still up to you):
+
+```sh
+MACOS_SIGNING_KEY="Developer ID Application: Name (TEAMID)" scripts/bundle-mac.sh
+```
+
+Everything the bundle contains is declared in `Cargo.toml` under
+`[package.metadata.bundle]` and `[package.metadata.bundle.osx]`:
+
+| Path | Role |
+| --- | --- |
+| `resources/AppIcon.icns` | app icon; rebuild from `app-icon.png` with `scripts/make-icon.sh` |
+| `resources/info/*.plist` | Info.plist fragments: TCC usage strings, supported platforms |
+| `resources/video-cropper.entitlements` | hardened-runtime entitlements |
+| `cover-generator/**` | copied to `Contents/Resources/cover-generator` (no `output/`, `.venv/`, `__pycache__/`) |
+
+Two runtime differences from `cargo run`:
+
+- The renderer inside the bundle is read-only, so on first launch it is copied
+  to `~/Library/Application Support/Video Cropper/cover-generator` and always
+  run from there (Pillow venv and generated covers included). Delete that
+  folder to re-seed it from the bundle.
+- Apps opened from Finder inherit a minimal `PATH`, so `main()` appends
+  `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin` to find `ffmpeg`,
+  `ffprobe`, `ffplay` and `pipenv`.
+
 ## Tools
 
 | Tab | What it does |
@@ -122,7 +164,10 @@ src/
   export.rs    ffmpeg clip export + shared -progress parsing
   model.rs     shared types and design tokens
   widgets.rs   buttons, panels, timeline, progress bar
-  utils.rs     time formatting, duration probing, temp cleanup
+  utils.rs     time formatting, duration probing, temp cleanup, bundle paths
+cover-generator/  Python cover renderer (shipped as a bundle resource)
+resources/    app icon, Info.plist fragments, entitlements
+scripts/      make-icon.sh, bundle-mac.sh
 docs/          architecture notes and agent workflow docs
 .scratch/      local issue tracker (specs and tickets)
 ```

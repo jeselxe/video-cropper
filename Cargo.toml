@@ -2,6 +2,8 @@
 name = "video-cropper"
 version = "0.1.0"
 edition = "2021"
+description = "A native clip-preparation tool for sports editors"
+license = "MIT"
 
 [dependencies]
 gpui = "*"
@@ -11,3 +13,38 @@ serde_json = "1"
 chrono = "0.4"
 image = "0.25"
 cpal = "0.15"
+
+# Assembled by `cargo bundle` (cargo-bundle >= 0.12 schema); see
+# scripts/bundle-mac.sh. Zed does the same thing for Zed.app, but with one
+# `[package.metadata.bundle-<channel>]` section per release channel.
+[package.metadata.bundle]
+name = "Video Cropper"
+identifier = "com.jesusgallego.video-cropper"
+icon = ["resources/AppIcon.icns"]
+category = "public.app-category.video"
+copyright = "© 2026 Jesús Gallego"
+# The Python renderer has to be copied rather than embedded: it is not a Rust
+# asset and pipenv needs a writable directory. Paths are listed one by one (no
+# directory root, no globs) so `output/`, `__pycache__/` and a local `.venv/`
+# never leak into the bundle.
+resources = [
+    "cover-generator/Pipfile",
+    "cover-generator/requirements.txt",
+    "cover-generator/teams.json",
+    "cover-generator/cli.py",
+    "cover-generator/cover.py",
+    "cover-generator/background",
+    "cover-generator/logos",
+]
+
+[package.metadata.bundle.osx]
+# Matches MACOSX_DEPLOYMENT_TARGET in scripts/bundle-mac.sh. Rust's own default
+# for this target is 10.12 and that is what plain `cargo run` produces, so keep
+# this at or below the oldest macOS you actually test on: a plist floor above
+# the host version makes Launch Services refuse to open the app with
+# kLSIncompatibleSystemVersionErr.
+minimum_system_version = "11.0"
+info_plist_exts = [
+    "resources/info/Permissions.plist",
+    "resources/info/SupportedPlatforms.plist",
+]

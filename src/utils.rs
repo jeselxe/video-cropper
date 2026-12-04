@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::model::CoverTeam;
@@ -72,8 +73,71 @@ pub(crate) fn clean_stale_temp_files(max_age: std::time::Duration) {
     }
 }
 
+/// Directory holding the cover renderer: `cli.py`, `teams.json`, `logos/`,
+/// `background/` and the `output/` folder pipenv writes into.
+///
+/// In a `.app` the renderer is shipped read-only in `Contents/Resources`, but
+/// pipenv needs a writable directory (it builds a `.venv` next to `cli.py`), so
+/// the bundle's copy is seeded once into Application Support and reused after
+/// that. Signing seals `Contents/Resources`, and anything written there would
+/// invalidate the signature.
 pub(crate) fn cover_dir() -> PathBuf {
+    if let Some(bundled) = bundled_cover_renderer() {
+        if let Some(installed) = install_cover_renderer(&bundled) {
+            return installed;
+        }
+        return bundled;
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cover-generator")
+}
+
+/// `Contents/Resources` of the enclosing `.app`, when the binary runs from one.
+fn bundle_resources() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // <App>.app/Contents/MacOS/<binary> -> <App>.app/Contents/Resources
+    let resources = exe.parent()?.parent()?.join("Resources");
+    resources.is_dir().then_some(resources)
+}
+
+fn bundled_cover_renderer() -> Option<PathBuf> {
+    let dir = bundle_resources()?.join("cover-generator");
+    dir.join("cli.py").is_file().then_some(dir)
+}
+
+fn install_cover_renderer(source: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let target = PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("Video Cropper")
+        .join("cover-generator");
+    // Only seed once: from then on this is the user's copy, backgrounds and all.
+    if !target.join("cli.py").is_file() {
+        copy_dir_without_state(source, &target).ok()?;
+    }
+    // `cli.py -o output` expects the folder to exist.
+    let _ = std::fs::create_dir_all(target.join("output"));
+    Some(target)
+}
+
+fn copy_dir_without_state(from: &Path, to: &Path) -> std::io::Result<()> {
+    const SKIP: [&str; 3] = [".venv", "output", "__pycache__"];
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if SKIP.iter().any(|skip| name.to_string_lossy() == *skip) {
+            continue;
+        }
+        let source = entry.path();
+        let target = to.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_dir_without_state(&source, &target)?;
+        } else {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn load_cover_teams() -> Vec<CoverTeam> {
@@ -112,4 +176,64 @@ pub(crate) fn load_cover_backgrounds() -> Vec<String> {
         .unwrap_or_default();
     files.sort();
     files
+}
+
+/// Directories that hold `ffmpeg` / `ffprobe` / `ffplay` / `pipenv` on a normal
+/// macOS setup but are missing from the `PATH` a Finder-launched app inherits
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`).
+const GUI_PATH_FALLBACKS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+/// Apps opened from Finder do not inherit the shell's `PATH`, so every
+/// `Command::new("ffmpeg")` would fail. Append the usual locations when they
+/// exist and are missing; existing entries keep their order, so `cargo run`
+/// behaves exactly as before.
+pub(crate) fn extend_path_for_gui_launch() {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let extended = merge_path_dirs(&current, &GUI_PATH_FALLBACKS.map(Path::new));
+    std::env::set_var("PATH", extended);
+}
+
+fn merge_path_dirs(current: &OsStr, extra: &[&Path]) -> OsString {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(current).collect();
+    for dir in extra {
+        if dir.is_dir() && !dirs.iter().any(|existing| existing.as_path() == *dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| current.to_os_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_path_dirs_appends_missing_dirs_after_existing_ones() {
+        let extra = std::env::temp_dir();
+        let merged = merge_path_dirs(OsStr::new("/usr/bin:/bin"), &[extra.as_path()]);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+
+        assert_eq!(
+            dirs.first().map(PathBuf::as_path),
+            Some(Path::new("/usr/bin"))
+        );
+        assert_eq!(dirs.get(1).map(PathBuf::as_path), Some(Path::new("/bin")));
+        assert_eq!(dirs.last().map(PathBuf::as_path), Some(extra.as_path()));
+    }
+
+    #[test]
+    fn merge_path_dirs_skips_dirs_that_are_already_listed() {
+        let extra = std::env::temp_dir();
+        let current = std::env::join_paths([extra.as_path(), Path::new("/usr/bin")]).unwrap();
+        let merged = merge_path_dirs(&current, &[extra.as_path()]);
+
+        assert_eq!(merged, current);
+    }
+
+    #[test]
+    fn merge_path_dirs_skips_dirs_that_do_not_exist() {
+        let merged = merge_path_dirs(OsStr::new("/usr/bin"), &[Path::new("/no/such/dir")]);
+
+        assert_eq!(merged, OsStr::new("/usr/bin"));
+    }
 }
