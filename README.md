@@ -195,8 +195,10 @@ src/
   crop.rs      Crop & Trim tab
   concat.rs    Concat tab, concat export with progress
   cover.rs     Cover tab, Python renderer bridge
-  youtube.rs   YouTube Data API client: OAuth, Keychain, resumable upload, finalize
-  upload.rs    Upload screen: prefill, playlist picker, transfer state, failure copy
+  youtube/     YouTube Data API client (http, oauth, keychain, session, transfer,
+               finalize, playlists) behind a thin `youtube.rs` facade
+  upload/      Upload screen (form, playlists, state, failure, record, view)
+               behind a thin `upload.rs` facade
   export.rs    ffmpeg clip export + shared -progress parsing
   model.rs     shared types and design tokens
   widgets.rs   buttons, panels, timeline, progress bar
