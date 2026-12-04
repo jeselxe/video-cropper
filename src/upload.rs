@@ -376,6 +376,35 @@ pub(crate) enum UploadPhase {
     Cancelled,
 }
 
+impl UploadPhase {
+    /// Stable name in `upload.json`. An unknown name reads as no record, so a
+    /// file written by a future version is ignored instead of guessed at.
+    fn as_str(self) -> &'static str {
+        match self {
+            UploadPhase::Idle => "idle",
+            UploadPhase::Starting => "starting",
+            UploadPhase::Uploading => "uploading",
+            UploadPhase::Finalizing => "finalizing",
+            UploadPhase::Done => "done",
+            UploadPhase::Failed => "failed",
+            UploadPhase::Cancelled => "cancelled",
+        }
+    }
+
+    fn from_str(text: &str) -> Option<Self> {
+        Some(match text {
+            "idle" => UploadPhase::Idle,
+            "starting" => UploadPhase::Starting,
+            "uploading" => UploadPhase::Uploading,
+            "finalizing" => UploadPhase::Finalizing,
+            "done" => UploadPhase::Done,
+            "failed" => UploadPhase::Failed,
+            "cancelled" => UploadPhase::Cancelled,
+            _ => return None,
+        })
+    }
+}
+
 /// How one finalize step stands, for the per-step status lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StepState {
@@ -429,6 +458,11 @@ pub(crate) struct UploadState {
     pub(crate) steps: Vec<FinalizeStepState>,
     /// The step whose retry the screen offers; `None` when nothing failed.
     pub(crate) failed_step: Option<youtube::FinalizeStep>,
+    /// What the editor can do about the failure, when it is a mapped one.
+    pub(crate) recovery: Option<Recovery>,
+    /// A one-off explanation of something the worker had to work around (for
+    /// now: an expired session that restarted the transfer from zero).
+    pub(crate) notice: Option<String>,
 }
 
 impl UploadState {
@@ -444,6 +478,13 @@ impl UploadState {
     /// Remember the session URI the initiation call returned.
     pub(crate) fn session(&mut self, uri: String) {
         self.session_uri = Some(uri);
+    }
+
+    /// Attach the file the transfer is reading, so the screen and the state
+    /// file both know which export is travelling.
+    pub(crate) fn with_path(mut self, path: PathBuf) -> Self {
+        self.local_path = Some(path);
+        self
     }
 
     /// Record bytes on the wire. The first snapshot leaves `Starting`; later
@@ -502,6 +543,8 @@ impl UploadState {
         self.failed_step = None;
         self.error = None;
         self.eta = None;
+        self.recovery = None;
+        self.notice = None;
     }
 
     /// → Failed at one finalize step. The video stays and the bytes stay sent:
@@ -570,6 +613,27 @@ impl UploadState {
         self.eta = None;
     }
 
+    /// → Failed with a mapped message and the one action that helps. Used for
+    /// every failure the editor can reason about (network, token, quota, file,
+    /// channel); [`Self::fail`] stays for the plain message-only cases.
+    pub(crate) fn fail_with(&mut self, failure: UploadFailure) {
+        self.recovery = Some(failure.recovery);
+        self.fail(failure.message);
+    }
+
+    /// The recorded session expired (`404`): YouTube kept nothing, so the
+    /// numbers go back to zero and the screen says why the bar restarted.
+    pub(crate) fn restarted(&mut self) {
+        self.bytes_sent = 0;
+        self.eta = None;
+        self.session_uri = None;
+        self.notice = Some(
+            "YouTube had already forgotten the interrupted upload, so it restarted from \
+             the beginning."
+                .into(),
+        );
+    }
+
     /// → Cancelled. The local file stays and the session is forgotten, so the
     /// screen is left with no orphaned transfer to resume by accident.
     pub(crate) fn cancel(&mut self) {
@@ -577,6 +641,8 @@ impl UploadState {
         self.eta = None;
         self.session_uri = None;
         self.error = None;
+        self.recovery = None;
+        self.notice = None;
     }
 
     /// Whether a transfer is still in flight (Start is disabled, Cancel is shown).
@@ -585,6 +651,19 @@ impl UploadState {
             self.phase,
             UploadPhase::Starting | UploadPhase::Uploading | UploadPhase::Finalizing
         )
+    }
+
+    /// Whether the recorded session can be picked up: bytes still owed, a
+    /// session URI to probe, and no video yet (a finished transfer has nothing
+    /// left to resume). A `404` at probe time restarts it, so an old record is
+    /// still resumable — it just costs the bytes again.
+    pub(crate) fn can_resume(&self) -> bool {
+        !self.is_running()
+            && self.phase != UploadPhase::Done
+            && self.phase != UploadPhase::Cancelled
+            && self.session_uri.is_some()
+            && self.video_id.is_none()
+            && self.local_path.is_some()
     }
 
     /// Transferred share, `0.0..=1.0`, for the bar.
@@ -600,6 +679,32 @@ impl UploadState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resume_offset(&self) -> u64 {
         self.bytes_sent
+    }
+
+    /// Rebuild the screen state from the record an earlier run left behind. The
+    /// phase is `Failed` because nothing is running: the numbers are the ones
+    /// that survived, and the one action on offer is Resume.
+    pub(crate) fn from_record(record: &UploadRecord) -> Self {
+        Self {
+            phase: UploadPhase::Failed,
+            bytes_sent: record.bytes_sent,
+            bytes_total: record.total_bytes,
+            session_uri: Some(record.session_uri.clone()),
+            video_id: record.video_id.clone(),
+            local_path: Some(record.file_path.clone()),
+            error: Some(interrupted_message(record)),
+            recovery: Some(Recovery::TryAgain),
+            ..Default::default()
+        }
+    }
+
+    /// One line for the footer, so an interrupted upload is discoverable
+    /// without opening the screen first.
+    pub(crate) fn resume_hint(&self) -> String {
+        format!(
+            "Upload interrupted at {:.0}% · ⌘U to resume",
+            self.percentage() * 100.0
+        )
     }
 
     /// One line under the bar: the phase, and for a transfer the numbers.
@@ -683,6 +788,399 @@ impl RateMeter {
         }
         let remaining = bytes_total.saturating_sub(bytes_sent) as f64;
         Some(Duration::from_secs_f64(remaining / self.bytes_per_second))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failure copy and recovery (ticket 06)
+// ---------------------------------------------------------------------------
+
+/// The one action a failure offers. Every case in the ticket maps to exactly
+/// one of these, so the screen never shows a dead end or two competing fixes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Recovery {
+    /// Network drop or a refusal worth repeating: pick the session up again.
+    TryAgain,
+    /// Google no longer accepts the sign-in.
+    SignInAgain,
+    /// The daily upload limit: only time helps.
+    WaitForReset,
+    /// The file is gone or unusable: export it again.
+    ExportAgain,
+    /// YouTube will not take a file this size: export a shorter one.
+    ShorterFile,
+    /// The channel itself cannot upload: fix it in Studio.
+    FixChannel,
+}
+
+impl Recovery {
+    /// The single button that follows the message. `resumable` picks the
+    /// transfer wording: a session that survived a drop says Resume, a failure
+    /// that never got a session says Try again.
+    pub(crate) fn label(self, resumable: bool) -> &'static str {
+        match self {
+            Recovery::TryAgain if resumable => "Resume upload",
+            Recovery::TryAgain => "Try the upload again",
+            Recovery::SignInAgain => "Sign in again",
+            Recovery::WaitForReset => "Try again after the reset",
+            Recovery::ExportAgain => "Export the sequence again",
+            Recovery::ShorterFile => "Export a shorter sequence",
+            Recovery::FixChannel => "Check the channel in Studio",
+        }
+    }
+
+    /// Whether the state file is worth keeping: a network drop or an expired
+    /// token leaves a session to resume, everything else does not.
+    pub(crate) fn is_permanent(self) -> bool {
+        matches!(
+            self,
+            Recovery::WaitForReset
+                | Recovery::ExportAgain
+                | Recovery::ShorterFile
+                | Recovery::FixChannel
+        )
+    }
+}
+
+/// One failure, in plain language, with the one thing to do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadFailure {
+    pub(crate) message: String,
+    pub(crate) recovery: Recovery,
+}
+
+impl UploadFailure {
+    fn new(message: impl Into<String>, recovery: Recovery) -> Self {
+        Self {
+            message: message.into(),
+            recovery,
+        }
+    }
+}
+
+/// The message for "the app could not reach Google", used by the network case
+/// and by anything a socket failure surfaces as.
+const NETWORK_MESSAGE: &str =
+    "Could not reach YouTube. The connection dropped; the bytes YouTube already has are \
+     kept, so resuming continues from where it stopped.";
+
+/// The message for "Google will not take this sign-in any more".
+const SIGN_IN_MESSAGE: &str =
+    "Google no longer accepts the YouTube sign-in. Sign in again, then resume the upload.";
+
+/// A quota refusal has to name the real limit: "quota exceeded" tells the
+/// editor nothing about when the upload will work again.
+const QUOTA_MESSAGE: &str =
+    "The upload limit for this Cloud project is used up: Google counts 100 video uploads per \
+     day, and 100 requests per minute. Trying again after midnight Pacific time works \
+     because the daily count resets.";
+
+/// Map a failed call to the one message and one action the ticket asks for.
+/// Deliberately no status codes in the copy: "403" is not something an editor
+/// can act on.
+pub(crate) fn failure_for(error: &youtube::YoutubeError) -> UploadFailure {
+    match error {
+        youtube::YoutubeError::Network(_) => {
+            UploadFailure::new(NETWORK_MESSAGE, Recovery::TryAgain)
+        }
+        youtube::YoutubeError::Auth(message) if message.contains("Not signed in") => {
+            UploadFailure::new(
+                "Not signed in to YouTube. Sign in, then start the upload again.",
+                Recovery::SignInAgain,
+            )
+        }
+        youtube::YoutubeError::Auth(_) | youtube::YoutubeError::Keychain(_) => {
+            UploadFailure::new(SIGN_IN_MESSAGE, Recovery::SignInAgain)
+        }
+        youtube::YoutubeError::Config(message) => {
+            UploadFailure::new(message.clone(), Recovery::SignInAgain)
+        }
+        youtube::YoutubeError::Channel(message) => {
+            UploadFailure::new(message.clone(), Recovery::FixChannel)
+        }
+        youtube::YoutubeError::Cancelled => UploadFailure::new(
+            "The upload was cancelled. The file is still on disk.",
+            Recovery::TryAgain,
+        ),
+        youtube::YoutubeError::Api {
+            status,
+            message,
+            reason,
+        } => {
+            let reason = reason.as_deref().unwrap_or_default();
+            if *status == 401 || is_revoked_token(reason) {
+                UploadFailure::new(SIGN_IN_MESSAGE, Recovery::SignInAgain)
+            } else if is_quota(reason) {
+                UploadFailure::new(QUOTA_MESSAGE, Recovery::WaitForReset)
+            } else if is_channel_refusal(reason) {
+                UploadFailure::new(
+                    youtube::channel_not_eligible().message(),
+                    Recovery::FixChannel,
+                )
+            } else if *status == 413 {
+                UploadFailure::new(
+                    "YouTube rejected the file as too large for one upload (the ceiling is \
+                     256 GiB). Export a shorter sequence.",
+                    Recovery::ShorterFile,
+                )
+            } else {
+                UploadFailure::new(
+                    format!("YouTube refused the upload: {message}"),
+                    Recovery::TryAgain,
+                )
+            }
+        }
+    }
+}
+
+fn is_revoked_token(reason: &str) -> bool {
+    matches!(reason, "authError" | "invalid_grant" | "invalid_token")
+}
+
+fn is_quota(reason: &str) -> bool {
+    matches!(
+        reason,
+        "quotaExceeded"
+            | "dailyLimitExceeded"
+            | "userRateLimitExceeded"
+            | "rateLimitExceeded"
+            | "uploadLimitExceeded"
+    )
+}
+
+fn is_channel_refusal(reason: &str) -> bool {
+    matches!(
+        reason,
+        "youtubeSignupRequired"
+            | "channelClosed"
+            | "channelNotEligible"
+            | "uploadNotEligible"
+            | "notEligible"
+    )
+}
+
+/// The file the record points at is gone (deleted, or moved between runs).
+pub(crate) fn file_missing_failure(path: &Path) -> UploadFailure {
+    UploadFailure::new(
+        format!(
+            "{} is no longer on disk, so the upload cannot continue. Export the sequence \
+             again.",
+            path.display()
+        ),
+        Recovery::ExportAgain,
+    )
+}
+
+/// An empty file is not an upload either, and the fix is the same export run.
+pub(crate) fn empty_file_failure(path: &Path) -> UploadFailure {
+    UploadFailure::new(
+        format!(
+            "{} is empty, so there is nothing to upload. Export the sequence again.",
+            path.display()
+        ),
+        Recovery::ExportAgain,
+    )
+}
+
+/// YouTube's ceiling for one upload: 256 GiB, checked before a byte moves.
+pub(crate) fn too_large_failure(total: u64) -> UploadFailure {
+    UploadFailure::new(
+        format!(
+            "The file is {}, over the 256 GiB YouTube accepts for one upload. Export a \
+             shorter sequence.",
+            format_size(total)
+        ),
+        Recovery::ShorterFile,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The state file (ticket 06)
+// ---------------------------------------------------------------------------
+
+/// Name of the state file under Application Support.
+pub(crate) const RECORD_FILE: &str = "upload.json";
+
+/// `~/Library/Application Support/Video Cropper/upload.json`.
+pub(crate) fn record_path() -> PathBuf {
+    youtube::support_dir().join(RECORD_FILE)
+}
+
+/// The part of an unfinished upload that survives a quit.
+///
+/// Holds exactly what a resume needs — the session, the bytes, the file, the
+/// phase — and nothing credential-shaped: the bearer token lives in memory and
+/// the refresh token in the Keychain, so this file is safe to leave on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadRecord {
+    pub(crate) session_uri: String,
+    pub(crate) bytes_sent: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) file_path: PathBuf,
+    pub(crate) phase: UploadPhase,
+    pub(crate) video_id: Option<String>,
+}
+
+impl UploadRecord {
+    /// The record for a transfer that could be picked up again, or `None` when
+    /// there is nothing to resume (no session yet, or the video already exists,
+    /// in which case a relaunch has no transfer left to continue).
+    pub(crate) fn from_state(state: &UploadState) -> Option<Self> {
+        if state.video_id.is_some() || !state.is_running() && state.phase != UploadPhase::Failed {
+            return None;
+        }
+        Some(Self {
+            session_uri: state.session_uri.clone()?,
+            bytes_sent: state.bytes_sent,
+            total_bytes: state.bytes_total,
+            file_path: state.local_path.clone()?,
+            phase: state.phase,
+            video_id: None,
+        })
+    }
+
+    /// Six documented keys, no more: a token has nowhere to hide in this shape.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session_uri": self.session_uri,
+            "bytes_sent": self.bytes_sent,
+            "total_bytes": self.total_bytes,
+            "file_path": self.file_path.display().to_string(),
+            "phase": self.phase.as_str(),
+            "video_id": self.video_id,
+        })
+    }
+
+    /// Read a record back. A missing or unusable field means no record: the
+    /// worst case is one fresh upload, never a resumed session pointed at the
+    /// wrong file.
+    pub(crate) fn from_json(json: &serde_json::Value) -> Option<Self> {
+        let session_uri = json.get("session_uri")?.as_str()?.trim();
+        if session_uri.is_empty() {
+            return None;
+        }
+        Some(Self {
+            session_uri: session_uri.to_string(),
+            bytes_sent: json.get("bytes_sent")?.as_u64()?,
+            total_bytes: json.get("total_bytes")?.as_u64()?,
+            file_path: PathBuf::from(json.get("file_path")?.as_str()?),
+            phase: UploadPhase::from_str(json.get("phase")?.as_str()?)?,
+            video_id: json
+                .get("video_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+        })
+    }
+
+    /// Whether this record describes a transfer worth offering to resume.
+    pub(crate) fn is_resumable(&self) -> bool {
+        self.video_id.is_none()
+            && self.total_bytes > 0
+            && matches!(
+                self.phase,
+                UploadPhase::Starting | UploadPhase::Uploading | UploadPhase::Failed
+            )
+    }
+}
+
+/// Write the record atomically: a temp file beside it, then a rename, so a
+/// crash mid-write never leaves half a JSON file to parse on the next launch.
+pub(crate) fn save_record(path: &Path, record: &UploadRecord) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    std::fs::write(&temp, record.to_json().to_string())?;
+    std::fs::rename(&temp, path)
+}
+
+/// The last record, if there is one worth resuming.
+pub(crate) fn load_record(path: &Path) -> Option<UploadRecord> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    UploadRecord::from_json(&json).filter(UploadRecord::is_resumable)
+}
+
+/// Remove the record. Success, cancel and a permanent failure all end here, so
+/// the next launch never offers to resume a transfer that cannot be resumed.
+pub(crate) fn clear_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let _ = std::fs::remove_file(PathBuf::from(temp));
+}
+
+/// Whether the state file outlives this state. A dropped connection keeps it (a
+/// network drop and a revoked token are both recoverable by resuming); success,
+/// cancel and the permanent failures remove it.
+pub(crate) fn record_survives(state: &UploadState) -> bool {
+    match state.phase {
+        UploadPhase::Done | UploadPhase::Cancelled => false,
+        UploadPhase::Failed => {
+            state.session_uri.is_some()
+                && state.video_id.is_none()
+                && state.local_path.is_some()
+                && !state.recovery.map(Recovery::is_permanent).unwrap_or(false)
+        }
+        _ => UploadRecord::from_state(state).is_some(),
+    }
+}
+
+/// Keep the state file in step with the state after every progress report.
+pub(crate) fn persist(path: &Path, state: &UploadState) {
+    if record_survives(state) {
+        if let Some(record) = UploadRecord::from_state(state) {
+            // A failed write costs a resume, never an upload: the transfer on
+            // the wire is unaffected, so the error is deliberately dropped.
+            let _ = save_record(path, &record);
+        }
+    } else {
+        clear_record(path);
+    }
+}
+
+/// What a restored record says in the transfer block.
+pub(crate) fn interrupted_message(record: &UploadRecord) -> String {
+    format!(
+        "The upload stopped at {} of {}. Resume continues from there.",
+        format_size(record.bytes_sent),
+        format_size(record.total_bytes)
+    )
+}
+
+/// How one attempt begins: a new session, or the one an earlier run recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UploadAttempt {
+    /// Nothing on the wire yet: initiate a session and send the whole file.
+    Fresh,
+    /// A recorded session: probe it, then send what is missing. `offset` is the
+    /// byte count that survived, kept so the bar starts where it was.
+    Resume {
+        session_uri: String,
+        offset: u64,
+        total: u64,
+    },
+}
+
+impl UploadAttempt {
+    /// The first screen state of the attempt. A resumed one shows the bytes
+    /// that survived, so the bar does not slide back to zero while probing.
+    fn starting_state(&self, total: u64) -> UploadState {
+        match self {
+            UploadAttempt::Fresh => UploadState::starting(total),
+            UploadAttempt::Resume {
+                session_uri,
+                offset,
+                ..
+            } => {
+                let mut state = UploadState::starting(total);
+                state.session(session_uri.clone());
+                state.bytes_sent = (*offset).min(total);
+                state
+            }
+        }
     }
 }
 
@@ -850,12 +1348,43 @@ impl CropPreview {
 
     /// Start the resumable transfer on a worker thread.
     ///
-    /// Everything network-bound (category cache, session initiation, the byte
-    /// transfer) happens inside `bg::run_streaming`, which hands snapshots of
-    /// [`UploadState`] back to this thread. Nothing here touches the network,
-    /// so the window keeps painting and the fields keep accepting keystrokes
-    /// for the whole upload.
+    /// Everything network-bound (channel gate, category cache, session
+    /// initiation, the byte transfer) happens inside `bg::run_streaming`, which
+    /// hands snapshots of [`UploadState`] back to this thread. Nothing here
+    /// touches the network, so the window keeps painting and the fields keep
+    /// accepting keystrokes for the whole upload.
     pub(crate) fn upload_start(&mut self, cx: &mut Context<Self>) {
+        self.run_upload(UploadAttempt::Fresh, cx);
+    }
+
+    /// Continue the session a previous attempt or launch recorded: the worker
+    /// probes it with an empty `PUT` and then sends only the bytes YouTube is
+    /// still missing.
+    pub(crate) fn upload_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.upload.as_ref() else {
+            return;
+        };
+        let offset = state.bytes_sent;
+        let total = state.bytes_total;
+        let session_uri = state.session_uri.clone();
+        match session_uri {
+            Some(session_uri) => self.run_upload(
+                UploadAttempt::Resume {
+                    session_uri,
+                    offset,
+                    total,
+                },
+                cx,
+            ),
+            // Nothing recorded to probe: this is a fresh upload.
+            None => self.run_upload(UploadAttempt::Fresh, cx),
+        }
+    }
+
+    /// One attempt, on a worker thread — or refused locally when the file
+    /// cannot travel at all (gone, empty, over the size ceiling), because that
+    /// answer never needs the network.
+    fn run_upload(&mut self, attempt: UploadAttempt, cx: &mut Context<Self>) {
         if self
             .upload
             .as_ref()
@@ -867,15 +1396,34 @@ impl CropPreview {
         let Some(path) = self.concat_output.clone() else {
             return;
         };
-        let Some(total) = file_size(&path) else {
-            let mut state = UploadState::starting(0);
-            state.fail(format!(
-                "{} is no longer on disk, so there is nothing to upload.",
-                path.display()
-            ));
-            self.upload = Some(state);
-            cx.notify();
+        let total = match file_size(&path) {
+            None => {
+                self.refuse(file_missing_failure(&path), cx);
+                return;
+            }
+            Some(0) => {
+                self.refuse(empty_file_failure(&path), cx);
+                return;
+            }
+            Some(total) => total,
+        };
+        if total > youtube::MAX_UPLOAD_BYTES {
+            self.refuse(too_large_failure(total), cx);
             return;
+        }
+        // A recorded session for different bytes is not a resume: the offsets
+        // would point into the wrong file, so the transfer starts over.
+        let attempt = match attempt {
+            UploadAttempt::Resume {
+                session_uri,
+                offset,
+                total: recorded,
+            } if recorded == total && offset < total => UploadAttempt::Resume {
+                session_uri,
+                offset,
+                total,
+            },
+            _ => UploadAttempt::Fresh,
         };
 
         // A fresh flag per attempt: a cancel cannot leak into the next upload.
@@ -891,14 +1439,21 @@ impl CropPreview {
         // `playlistItems.insert` entirely ("No playlist" is a real choice).
         let playlist_id = self.playlists.playlist_id();
         let auth = self.youtube.clone();
-        self.upload = Some(UploadState::starting(total));
+        let record = record_path();
+        self.upload = Some(attempt.starting_state(total).with_path(local_path.clone()));
 
         bg::run_streaming(
             cx,
             move |report| {
-                let mut state = UploadState::starting(total);
-                state.local_path = Some(local_path);
-                report(state.clone());
+                let mut state = attempt.starting_state(total).with_path(local_path);
+                // Every snapshot reaches the state file too, so a quit costs at
+                // most one chunk. `persist` also removes the file once the
+                // transfer cannot be resumed any more.
+                let mut publish = |state: &UploadState| {
+                    persist(&record, state);
+                    report(state.clone());
+                };
+                publish(&state);
                 let mut meter = RateMeter::new();
                 let started = Instant::now();
 
@@ -918,18 +1473,47 @@ impl CropPreview {
 
                 let result = {
                     let mut session = youtube::lock(&auth);
-                    let mut publish = |event: youtube::UploadEvent| match event {
+                    let mut on_event = |event: youtube::UploadEvent| match event {
                         youtube::UploadEvent::Session(uri) => {
                             state.session(uri);
-                            report(state.clone());
+                            publish(&state);
                         }
                         youtube::UploadEvent::Progress { sent, total } => {
                             let eta = meter.sample(sent, started.elapsed(), total);
                             state.progress(sent, eta);
-                            report(state.clone());
+                            publish(&state);
+                        }
+                        youtube::UploadEvent::Restarted => {
+                            state.restarted();
+                            publish(&state);
                         }
                     };
-                    youtube::upload_video(&mut session, &path, &metadata, &cancel, &mut publish)
+                    // The channel gate runs first: a channel that cannot upload
+                    // has to read as a channel problem, not as a mystery once
+                    // the bytes are already moving.
+                    match session.check_channel_can_upload() {
+                        Err(error) => Err(error),
+                        Ok(()) => match &attempt {
+                            UploadAttempt::Fresh => youtube::upload_video(
+                                &mut session,
+                                &path,
+                                &metadata,
+                                &cancel,
+                                &mut on_event,
+                            ),
+                            UploadAttempt::Resume {
+                                session_uri, total, ..
+                            } => youtube::resume_upload(
+                                &mut session,
+                                &path,
+                                &metadata,
+                                session_uri,
+                                *total,
+                                &cancel,
+                                &mut on_event,
+                            ),
+                        },
+                    }
                 };
 
                 match result {
@@ -937,14 +1521,16 @@ impl CropPreview {
                         // The bytes are up: from here on nothing can cost the
                         // transfer, only a retry of one cheap call.
                         state.finalize(outcome.video_id.clone());
-                        report(state.clone());
+                        // `publish` persists the snapshot as well as reporting
+                        // it, so a restart mid-finalize resumes here too.
+                        publish(&state);
                         let plan = youtube::FinalizePlan {
                             applied: Vec::new(),
                             playlist_id: playlist_id.clone(),
                         };
                         let mut on_step = |event: youtube::FinalizeEvent| {
                             state.finalize_event(&event);
-                            report(state.clone());
+                            publish(&state);
                         };
                         let finished = {
                             let mut session = youtube::lock(&auth);
@@ -963,12 +1549,22 @@ impl CropPreview {
                         }
                     }
                     Err(youtube::YoutubeError::Cancelled) => state.cancel(),
-                    Err(error) => state.fail(error.message()),
+                    Err(error) => state.fail_with(failure_for(&error)),
                 }
-                report(state);
+                publish(&state);
             },
             |this, state, _cx| this.upload = Some(state),
         );
+        cx.notify();
+    }
+
+    /// Fail without touching the network, with the copy and the one action the
+    /// case deserves.
+    fn refuse(&mut self, failure: UploadFailure, cx: &mut Context<Self>) {
+        let mut state = UploadState::starting(0);
+        state.fail_with(failure);
+        persist(&record_path(), &state);
+        self.upload = Some(state);
         cx.notify();
     }
 
@@ -1039,7 +1635,53 @@ impl CropPreview {
         youtube::cancel(&self.upload_cancel);
         if let Some(state) = self.upload.as_mut() {
             state.cancel();
+            // A cancelled transfer is not resumable by design: the record goes
+            // so the next launch does not offer it back.
+            persist(&record_path(), state);
         }
+    }
+
+    /// Run the one action a mapped failure offers. Every case ends somewhere
+    /// useful: the same session again, a new sign-in, a new export, or Studio.
+    pub(crate) fn apply_recovery(&mut self, recovery: Recovery, cx: &mut Context<Self>) {
+        match recovery {
+            Recovery::TryAgain | Recovery::WaitForReset => {
+                let resumable = self
+                    .upload
+                    .as_ref()
+                    .map(UploadState::can_resume)
+                    .unwrap_or(false);
+                if resumable {
+                    self.upload_resume(cx);
+                } else {
+                    self.upload_start(cx);
+                }
+            }
+            Recovery::SignInAgain => self.youtube_sign_in(cx),
+            // The fix is a new export, which starts on the Concat tab.
+            Recovery::ExportAgain | Recovery::ShorterFile => self.close_upload(),
+            Recovery::FixChannel => {
+                bg::run(
+                    cx,
+                    || youtube::open_url(STUDIO_URL),
+                    |_this, _result, _cx| {},
+                );
+            }
+        }
+    }
+
+    /// Pick up an interrupted transfer at launch: the file path, the session
+    /// and the bytes already sent all come back from the record, so `⌘U` offers
+    /// Resume instead of starting a second upload.
+    pub(crate) fn restore_upload_session(&mut self) {
+        let Some(record) = load_record(&record_path()) else {
+            return;
+        };
+        self.concat_output = Some(record.file_path.clone());
+        // The interrupted upload lives on Concat, so land the editor there and
+        // leave the screen one keystroke away instead of forcing an overlay.
+        self.active_tool = Tool::Concat;
+        self.upload = Some(UploadState::from_record(&record));
     }
 
     /// Keystrokes while the upload screen is up. `Esc` closes it; otherwise the
@@ -1150,17 +1792,49 @@ impl CropPreview {
             .as_ref()
             .map(|state| state.phase == UploadPhase::Done)
             .unwrap_or(false);
+        // A recorded session outlives a quit, so the one action on offer is
+        // Resume — Start would throw the bytes YouTube already has away.
+        let resumable = upload_state
+            .as_ref()
+            .map(UploadState::can_resume)
+            .unwrap_or(false);
         // Start needs a finished file, a working YouTube connection and no
         // transfer already in flight. Once the video is up and its details are
         // applied there is nothing left to start.
         let ready = self.concat_output.is_some()
             && matches!(auth_state, Some(AuthState::Connected { .. }))
             && !running
-            && !done;
+            && !done
+            && !resumable;
         if let Some(state) = upload_state.as_ref() {
             card = card.child(transfer_panel(state));
             if done {
                 card = card.child(done_panel(state));
+            }
+            // One message, one recovery action: the mapped failure carries the
+            // only fix that helps, and a resumable session without a mapped
+            // failure still offers Resume.
+            if let Some(recovery) = state.recovery {
+                let label = recovery.label(resumable);
+                card = card.child(widgets::button_cx(
+                    cx,
+                    label,
+                    "upload-recovery",
+                    move |this, _event, cx| {
+                        this.apply_recovery(recovery, cx);
+                        cx.notify();
+                    },
+                ));
+            } else if resumable {
+                card = card.child(widgets::button_cx(
+                    cx,
+                    "Resume upload",
+                    "upload-resume",
+                    |this, _event, cx| {
+                        this.upload_resume(cx);
+                        cx.notify();
+                    },
+                ));
             }
             if state.can_retry_finalize() {
                 card = card.child(widgets::button_cx(
@@ -1260,6 +1934,9 @@ impl CropPreview {
 
 /// Plain-language errors read in red, everything else in the muted grey.
 const ERROR_TEXT: u32 = 0xf87171;
+
+/// Where a channel-level problem gets fixed; `Recovery::FixChannel` opens it.
+const STUDIO_URL: &str = "https://studio.youtube.com";
 
 /// The YouTube connection row: sign in, waiting, connected, or the reason the
 /// last attempt failed. Sits inside the upload card, above the metadata fields.
@@ -1441,6 +2118,12 @@ fn transfer_panel(state: &UploadState) -> AnyElement {
                 .text_xs()
                 .text_color(rgb(if failed { ERROR_TEXT } else { MUTED }))
                 .child(state.status_label()),
+        )
+        .children(
+            state
+                .notice
+                .as_ref()
+                .map(|notice| div().text_xs().text_color(rgb(MUTED)).child(notice.clone())),
         )
         .children(state.steps.iter().map(step_row))
         .into_any_element()
@@ -1955,6 +2638,313 @@ mod tests {
         assert_eq!(state.retry_step(), Some(FinalizeStep::Thumbnail));
         assert_eq!(state.steps[0].state, StepState::Applied);
         assert_eq!(state.steps[1].state, StepState::Pending);
+    }
+
+    // ---- durability and failure copy (ticket 06) -------------------------
+
+    /// A record file unique to this test binary, cleaned first so a rerun
+    /// starts from nothing.
+    fn record_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vc-upload-record-{}-{name}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Ten megabytes, four of them already on YouTube's side.
+    fn interrupted_state() -> UploadState {
+        let mut state =
+            UploadState::starting(10_000_000).with_path(PathBuf::from("/tmp/palencia-leon.mp4"));
+        state.session("https://upload.example/session/abc".into());
+        state.progress(4_000_000, None);
+        state
+    }
+
+    #[test]
+    fn a_record_round_trips_through_an_atomic_write() {
+        let path = record_file("round-trip");
+        let record = UploadRecord::from_state(&interrupted_state()).expect("a live session saves");
+        save_record(&path, &record).unwrap();
+
+        // Written beside the target and renamed: nothing half-written is left.
+        let temp = PathBuf::from(format!("{}.tmp", path.display()));
+        assert!(!temp.exists(), "the temp file must be renamed away");
+
+        let loaded = load_record(&path).expect("the record reads back");
+        assert_eq!(loaded, record);
+        assert_eq!(loaded.session_uri, "https://upload.example/session/abc");
+        assert_eq!(loaded.bytes_sent, 4_000_000);
+        assert_eq!(loaded.total_bytes, 10_000_000);
+        assert_eq!(loaded.file_path, PathBuf::from("/tmp/palencia-leon.mp4"));
+        assert_eq!(loaded.phase, UploadPhase::Uploading);
+        clear_record(&path);
+    }
+
+    #[test]
+    fn a_half_written_or_unknown_record_is_ignored_instead_of_resumed() {
+        let path = record_file("half");
+        std::fs::write(&path, "{\"session_uri\": \"https://upl").unwrap();
+        assert!(load_record(&path).is_none());
+
+        // A phase this build does not know is not guessed at.
+        std::fs::write(
+            &path,
+            r#"{"session_uri":"https://upload.example/a","bytes_sent":1,"total_bytes":2,"file_path":"/tmp/a.mp4","phase":"teleporting","video_id":null}"#,
+        )
+        .unwrap();
+        assert!(load_record(&path).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_state_file_can_never_hold_a_token() {
+        let path = record_file("no-token");
+        persist(&path, &interrupted_state());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lower = text.to_lowercase();
+        for secret in [
+            "token",
+            "bearer",
+            "authorization",
+            "refresh",
+            "secret",
+            "ya29",
+        ] {
+            assert!(!lower.contains(secret), "{secret} leaked into {text}");
+        }
+
+        // The shape is exactly the six documented keys, so a token has nowhere
+        // to hide even if a caller tried to pass one.
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut keys: Vec<String> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| key.clone())
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "bytes_sent".to_string(),
+                "file_path".to_string(),
+                "phase".to_string(),
+                "session_uri".to_string(),
+                "total_bytes".to_string(),
+                "video_id".to_string(),
+            ]
+        );
+
+        // A credential-shaped key in a handwritten file is ignored on read.
+        let mut handwritten = json.clone();
+        handwritten["access_token"] = serde_json::Value::String("ya29.secret".into());
+        let reread = UploadRecord::from_json(&handwritten).unwrap();
+        assert_eq!(reread, UploadRecord::from_json(&json).unwrap());
+        clear_record(&path);
+    }
+
+    #[test]
+    fn the_state_file_goes_on_success_cancel_and_permanent_failure() {
+        let path = record_file("removal");
+        persist(&path, &interrupted_state());
+        assert!(path.exists(), "a live transfer is worth resuming");
+
+        let mut done = interrupted_state();
+        done.done();
+        assert!(!record_survives(&done));
+        persist(&path, &done);
+        assert!(!path.exists());
+
+        let mut cancelled = interrupted_state();
+        cancelled.cancel();
+        assert!(!record_survives(&cancelled));
+
+        // A dropped connection keeps the file: that is the resumable case.
+        let mut dropped = interrupted_state();
+        dropped.fail_with(failure_for(&youtube::YoutubeError::Network(
+            "offline".into(),
+        )));
+        assert!(record_survives(&dropped));
+        persist(&path, &dropped);
+        assert!(path.exists());
+
+        // A used-up quota does not: there is nothing left to resume.
+        let mut quota = interrupted_state();
+        quota.fail_with(failure_for(&youtube::YoutubeError::Api {
+            status: 403,
+            message: "quota".into(),
+            reason: Some("quotaExceeded".into()),
+        }));
+        assert!(!record_survives(&quota));
+        persist(&path, &quota);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_restored_record_offers_a_resume_from_the_recorded_byte() {
+        let record = UploadRecord::from_state(&interrupted_state()).unwrap();
+        let state = UploadState::from_record(&record);
+
+        assert_eq!(state.phase, UploadPhase::Failed);
+        assert!(!state.is_running());
+        assert!(state.can_resume());
+        assert_eq!(state.resume_offset(), 4_000_000);
+        assert_eq!(state.bytes_total, 10_000_000);
+        assert_eq!(state.recovery, Some(Recovery::TryAgain));
+        assert_eq!(
+            state.error.as_deref(),
+            Some("The upload stopped at 4.0 MB of 10.0 MB. Resume continues from there.")
+        );
+        assert_eq!(
+            state.resume_hint(),
+            "Upload interrupted at 40% · ⌘U to resume"
+        );
+    }
+
+    #[test]
+    fn a_finished_or_sessionless_transfer_offers_no_resume() {
+        // The video exists: there is no transfer left, only a finalize retry.
+        let mut finished = interrupted_state();
+        finished.finalize("vid-1".into());
+        assert!(UploadRecord::from_state(&finished).is_none());
+        assert!(!finished.can_resume());
+
+        // Nothing was ever on the wire.
+        let fresh = UploadState::starting(10);
+        assert!(UploadRecord::from_state(&fresh).is_none());
+        assert!(!fresh.can_resume());
+    }
+
+    #[test]
+    fn an_expired_session_restarts_the_numbers_and_says_so() {
+        let mut state = interrupted_state();
+        state.restarted();
+
+        assert_eq!(state.bytes_sent, 0);
+        assert!(state.session_uri.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("restarted from the beginning"));
+    }
+
+    #[test]
+    fn every_failure_has_one_plain_message_and_one_action() {
+        let offline = failure_for(&youtube::YoutubeError::Network("dns".into()));
+        assert_eq!(offline.recovery, Recovery::TryAgain);
+        assert!(
+            offline.message.starts_with("Could not reach YouTube"),
+            "{}",
+            offline.message
+        );
+
+        let revoked = failure_for(&youtube::YoutubeError::Api {
+            status: 401,
+            message: "Invalid Credentials".into(),
+            reason: Some("authError".into()),
+        });
+        assert_eq!(revoked.recovery, Recovery::SignInAgain);
+        assert!(
+            revoked.message.contains("no longer accepts"),
+            "{}",
+            revoked.message
+        );
+
+        // Never signed in is not the same problem as a revoked token, even
+        // though the fix is the same button.
+        let signed_out = failure_for(&youtube::YoutubeError::Auth(
+            "Not signed in to YouTube. Sign in from the upload screen first.".into(),
+        ));
+        assert_eq!(signed_out.recovery, Recovery::SignInAgain);
+        assert!(
+            signed_out.message.starts_with("Not signed in"),
+            "{}",
+            signed_out.message
+        );
+
+        // Quota has to name the real limit, not repeat Google's wording.
+        let quota = failure_for(&youtube::YoutubeError::Api {
+            status: 403,
+            message: "The request cannot be completed because you have exceeded your quota.".into(),
+            reason: Some("quotaExceeded".into()),
+        });
+        assert_eq!(quota.recovery, Recovery::WaitForReset);
+        assert!(
+            quota.message.contains("100 video uploads per day"),
+            "{}",
+            quota.message
+        );
+        assert!(!quota.message.to_lowercase().contains("quota exceeded"));
+        assert!(!quota.message.contains("403"), "{}", quota.message);
+
+        let missing = file_missing_failure(Path::new("/tmp/gone.mp4"));
+        assert_eq!(missing.recovery, Recovery::ExportAgain);
+        assert!(
+            missing.message.contains("no longer on disk"),
+            "{}",
+            missing.message
+        );
+
+        let large = too_large_failure(300 * 1024 * 1024 * 1024);
+        assert_eq!(large.recovery, Recovery::ShorterFile);
+        assert!(large.message.contains("256 GiB"), "{}", large.message);
+
+        let channel = failure_for(&youtube::channel_not_eligible());
+        assert_eq!(channel.recovery, Recovery::FixChannel);
+        assert!(
+            channel.message.contains("cannot take uploads"),
+            "{}",
+            channel.message
+        );
+        assert!(!channel.message.contains("403"), "{}", channel.message);
+
+        // An unmapped refusal never leaks the status code into the copy.
+        let other = failure_for(&youtube::YoutubeError::Api {
+            status: 500,
+            message: "backend error".into(),
+            reason: None,
+        });
+        assert_eq!(other.recovery, Recovery::TryAgain);
+        assert!(!other.message.contains("500"), "{}", other.message);
+    }
+
+    #[test]
+    fn a_failure_offers_the_one_action_that_fits() {
+        assert_eq!(Recovery::TryAgain.label(true), "Resume upload");
+        assert_eq!(Recovery::TryAgain.label(false), "Try the upload again");
+        assert_eq!(Recovery::SignInAgain.label(false), "Sign in again");
+        assert_eq!(
+            Recovery::WaitForReset.label(false),
+            "Try again after the reset"
+        );
+        assert_eq!(
+            Recovery::ExportAgain.label(false),
+            "Export the sequence again"
+        );
+        assert_eq!(
+            Recovery::ShorterFile.label(false),
+            "Export a shorter sequence"
+        );
+        assert_eq!(
+            Recovery::FixChannel.label(false),
+            "Check the channel in Studio"
+        );
+
+        // Only the recoverable ones keep the state file.
+        assert!(!Recovery::TryAgain.is_permanent());
+        assert!(!Recovery::SignInAgain.is_permanent());
+        for permanent in [
+            Recovery::WaitForReset,
+            Recovery::ExportAgain,
+            Recovery::ShorterFile,
+            Recovery::FixChannel,
+        ] {
+            assert!(permanent.is_permanent());
+        }
     }
 
     #[test]
