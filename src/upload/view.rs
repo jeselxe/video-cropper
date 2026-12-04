@@ -652,6 +652,10 @@ impl CropPreview {
             .border_color(rgb(BORDER))
             .rounded_md()
             .shadow_lg()
+            // The card grows with the form, so cap it to the window and let the
+            // body scroll instead of pushing the header and actions off-screen.
+            .max_h(gpui::relative(0.92))
+            .overflow_hidden()
             .text_color(rgb(TEXT))
             .on_click(cx.listener(|_this, _event, _window, cx| {
                 cx.stop_propagation();
@@ -659,6 +663,7 @@ impl CropPreview {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .child(
@@ -669,6 +674,21 @@ impl CropPreview {
                     )
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Esc to close")),
             );
+
+        // Everything between the header and the actions scrolls: the form is
+        // taller than the window once a transfer panel, a failure, a playlist
+        // list and the Done panel are on screen together.
+        let mut body = div()
+            .id("upload-body")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_h(px(0.0))
+            // `Overflow::Scroll` with a zero scrollbar width behaves like
+            // `Hidden`, so the width is what makes the body scrollable at all.
+            .scrollbar_width(px(6.0))
+            .overflow_y_scroll();
 
         let mut details = div()
             .flex()
@@ -706,7 +726,7 @@ impl CropPreview {
                 },
             ));
         }
-        card = card.child(
+        body = body.child(
             widgets::panel()
                 .flex()
                 .gap_2()
@@ -715,9 +735,9 @@ impl CropPreview {
                 .child(details),
         );
 
-        card = card.child(auth_panel(auth_state.as_ref(), cx));
+        body = body.child(auth_panel(auth_state.as_ref(), cx));
 
-        card = card
+        body = body
             .child(text_field(
                 cx,
                 UploadField::Title,
@@ -770,9 +790,9 @@ impl CropPreview {
             && !resumable
             && !has_video;
         if let Some(state) = upload_state.as_ref() {
-            card = card.child(transfer_panel(state));
+            body = body.child(transfer_panel(state));
             if done {
-                card = card.child(done_panel(state));
+                body = body.child(done_panel(state));
             }
             // One message, one recovery action: every failure carries the only
             // fix that helps (a finalize failure carries Retry finalize, a
@@ -780,7 +800,7 @@ impl CropPreview {
             // session without a failure still offers Resume.
             if let Some(recovery) = state.recovery() {
                 let label = recovery.label(resumable);
-                card = card.child(widgets::button_cx(
+                body = body.child(widgets::button_cx(
                     cx,
                     label,
                     "upload-recovery",
@@ -790,7 +810,7 @@ impl CropPreview {
                     },
                 ));
             } else if resumable {
-                card = card.child(widgets::button_cx(
+                body = body.child(widgets::button_cx(
                     cx,
                     "Resume upload",
                     "upload-resume",
@@ -801,7 +821,7 @@ impl CropPreview {
                 ));
             }
             if let Some(studio) = state.studio_url() {
-                card = card.child(widgets::button_cx(
+                body = body.child(widgets::button_cx(
                     cx,
                     "Open in Studio",
                     "upload-open-studio",
@@ -818,8 +838,11 @@ impl CropPreview {
             }
         }
 
+        card = card.child(body);
+
         let mut start = div()
             .id("upload-start")
+            .flex_shrink_0()
             .h(px(36.0))
             .w_full()
             .flex()
@@ -848,13 +871,19 @@ impl CropPreview {
             } else {
                 "Start upload"
             }))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(if ready {
-                "The transfer starts right away; keep editing while it runs."
-            } else if running {
-                "Edits are applied once the transfer finishes."
-            } else {
-                "Sign in to YouTube and export the sequence to start an upload."
-            }));
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if ready {
+                        "The transfer starts right away; keep editing while it runs."
+                    } else if running {
+                        "Edits are applied once the transfer finishes."
+                    } else {
+                        "Sign in to YouTube and export the sequence to start an upload."
+                    }),
+            );
 
         // Cancel is a transfer action. Once the video exists there is nothing
         // left to cancel: the screen offers Retry finalize instead, and
