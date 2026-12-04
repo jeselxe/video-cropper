@@ -1099,33 +1099,40 @@ fn auth_panel(state: Option<&AuthState>, cx: &mut Context<CropPreview>) -> AnyEl
 /// current phase. Same visual rhythm as the export panel on Concat.
 fn transfer_panel(state: &UploadState) -> AnyElement {
     let failed = state.phase == UploadPhase::Failed;
-    widgets::panel()
+    // Nothing is on the wire in Idle (a cancel leaves the screen there), so the
+    // numbers would only restate "nothing is happening".
+    let transferring = state.phase != UploadPhase::Idle;
+    let mut panel = widgets::panel()
         .flex()
         .flex_col()
         .gap_1()
-        .child(widgets::section_label("Transfer"))
-        .child(
-            div()
-                .h(px(4.0))
-                .w_full()
-                .bg(rgb(PANEL_ALT))
-                .rounded_sm()
-                .child(
-                    div()
-                        .h(px(4.0))
-                        .w(gpui::relative(state.percentage()))
-                        .bg(rgb(ACCENT)),
+        .child(widgets::section_label("Transfer"));
+    if transferring {
+        panel = panel
+            .child(
+                div()
+                    .h(px(4.0))
+                    .w_full()
+                    .bg(rgb(PANEL_ALT))
+                    .rounded_sm()
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .w(gpui::relative(state.percentage()))
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+            .child(widgets::stat_row(
+                "Sent",
+                format!(
+                    "{} of {}",
+                    format_size(state.bytes_sent),
+                    format_size(state.bytes_total)
                 ),
-        )
-        .child(widgets::stat_row(
-            "Sent",
-            format!(
-                "{} of {}",
-                format_size(state.bytes_sent),
-                format_size(state.bytes_total)
-            ),
-        ))
-        .child(widgets::stat_row("Time left", format_eta(state.eta)))
+            ))
+            .child(widgets::stat_row("Time left", format_eta(state.eta)));
+    }
+    panel
         .child(
             div()
                 .text_xs()
